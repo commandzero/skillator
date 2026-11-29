@@ -289,7 +289,8 @@ fn reload_target_for_tui(
 ) -> Result<(LoadedTargetState, Option<String>, Option<String>), WorkflowError> {
     let (user, user_error) = user::load_user_for_tui(paths)?;
     let (repository, repository_error) = repo::load_repository_for_tui(paths, directory)?;
-    let mut state = build_target_state(user, repository, library, library_config);
+    let mut state =
+        build_target_state_with_skillsets(user, repository, (library, library_config), Some(paths));
     if let Some(error) = library_error {
         for tab in &mut state.tabs {
             tab.rows
@@ -661,9 +662,11 @@ pub(super) fn run_target_once(
                     Ok(Some(InteractionExit::Target(PathBuf::from(value))))
                 }
                 Effect::Undo => Ok(Some(InteractionExit::Reload)),
-                Effect::ApplyLocationEdit { .. } => Ok(None),
-                Effect::RefreshLibrary => Ok(None),
-                Effect::ApplySourceKey(_) => Ok(None),
+                Effect::ApplyLocationEdit { .. }
+                | Effect::OpenSkillsetEditor { .. }
+                | Effect::StageSkillset { .. }
+                | Effect::RefreshLibrary
+                | Effect::ApplySourceKey(_) => Ok(None),
             }
         },
         |model| {
@@ -734,19 +737,60 @@ fn sync_reloaded_target_model(
     );
 }
 
+#[cfg(test)]
 pub(super) fn build_target_state(
     user: UserScopeSession,
     repository: TargetSession,
     library: &LibrarySnapshot,
     library_config: &LibraryConfig,
 ) -> LoadedTargetState {
-    let mut tabs = user::tabs(&user, library, library_config);
+    build_target_state_with_skillsets(user, repository, (library, library_config), None)
+}
+
+fn build_target_state_with_skillsets(
+    user: UserScopeSession,
+    repository: TargetSession,
+    (library, library_config): (&LibrarySnapshot, &LibraryConfig),
+    paths: Option<&AppPaths>,
+) -> LoadedTargetState {
+    let user_scope =
+        paths.map(|paths| crate::app::inspect_effective_scope(paths, &user.target, &user.config));
+    let repo_scope = paths.map(|paths| {
+        crate::app::inspect_effective_scope(paths, &repository.target, &repository.config)
+    });
+    let user_effective = user_scope
+        .as_ref()
+        .map_or(&user.config, |scope| &scope.config);
+    let repo_effective = repo_scope
+        .as_ref()
+        .map_or(&repository.config, |scope| &scope.config);
+    let mut tabs = user::tabs(&user, user_effective, library, library_config);
     tabs.extend(repo::tabs(
         &repository,
-        &user.config,
+        repo_effective,
+        &user::user_enabled_skills(&user),
         library,
         library_config,
     ));
+    if let Some(paths) = paths {
+        let catalog = crate::remote::load_skillset_catalog(paths.home())
+            .map(|session| session.catalog)
+            .unwrap_or_default();
+        for tab in &mut tabs {
+            let effective = match tab.scope {
+                TargetTabScope::User => user_scope.as_ref(),
+                TargetTabScope::Repository => repo_scope.as_ref(),
+            };
+            if let Some(effective) = effective {
+                super::skillsets::add_scope_rows(
+                    &mut tab.rows,
+                    &tab.directory,
+                    effective,
+                    (&catalog, library),
+                );
+            }
+        }
+    }
     LoadedTargetState {
         user,
         repository,
@@ -927,7 +971,7 @@ fn apply_directory_edit(
         );
         return;
     }
-    let candidate = match if edit {
+    let mut candidate = match if edit {
         parse_directory_editor(value)
     } else {
         parse_chooser_directory(value, &state.tabs, scope)
@@ -950,7 +994,7 @@ fn apply_directory_edit(
     if edit
         && candidate.path() != state.tabs[model.directory_index].directory.path()
         && model.rows.iter().any(|row| {
-            row.kind == RowKind::Skill
+            matches!(row.kind, RowKind::Skill | RowKind::Skillset)
                 && (row.check == Some(CheckState::Checked)
                     || row.initial_check == Some(CheckState::Checked))
         })
@@ -968,6 +1012,7 @@ fn apply_directory_edit(
         .map(|tab| tab.directory.clone())
         .collect::<Vec<_>>();
     if edit {
+        candidate.retain_skillset_preferences(&state.tabs[model.directory_index].directory);
         let current_key = state.tabs[model.directory_index].directory.key();
         let index = proposed
             .iter()
@@ -990,18 +1035,7 @@ fn apply_directory_edit(
     if edit {
         state.tabs[model.directory_index].directory = candidate;
     } else {
-        let rows = match scope {
-            TargetTabScope::User => {
-                user::rows_for_new_directory(&candidate, &state.user, library, library_config)
-            }
-            TargetTabScope::Repository => repo::rows_for_new_directory(
-                &candidate,
-                &state.repository,
-                &state.user.config,
-                library,
-                library_config,
-            ),
-        };
+        let rows = rows_for_new_tab(paths, state, (&candidate, scope), (library, library_config));
         state.tabs.push(TargetTab {
             scope,
             rows,
@@ -1013,6 +1047,37 @@ fn apply_directory_edit(
     sync_target_tab_model(model, &state.tabs, dirty_scopes);
     activate_target_tab(model, &state.tabs, dirty_scopes, model.directory_index);
     model.unavailable = None;
+}
+
+fn rows_for_new_tab(
+    paths: &AppPaths,
+    state: &LoadedTargetState,
+    (candidate, scope): (&SkillDirectoryConfig, TargetTabScope),
+    (library, library_config): (&LibrarySnapshot, &LibraryConfig),
+) -> Vec<Row> {
+    let mut rows = match scope {
+        TargetTabScope::User => {
+            user::rows_for_new_directory(candidate, &state.user, library, library_config)
+        }
+        TargetTabScope::Repository => repo::rows_for_new_directory(
+            candidate,
+            &state.repository,
+            &user::user_enabled_skills(&state.user),
+            library,
+            library_config,
+        ),
+    };
+    if let Ok(catalog) = crate::remote::load_skillset_catalog(paths.home()) {
+        let effective =
+            crate::skillsets::resolve_scope(&RepositoryConfig::empty(), &catalog.catalog, &[]);
+        super::skillsets::add_scope_rows(
+            &mut rows,
+            candidate,
+            &effective,
+            (&catalog.catalog, library),
+        );
+    }
+    rows
 }
 
 pub(super) fn delete_target_directory(
@@ -1031,7 +1096,7 @@ pub(super) fn delete_target_directory(
     }
     let index = model.directory_index.min(tabs.len() - 1);
     if tabs[index].rows.iter().any(|row| {
-        row.kind == RowKind::Skill
+        matches!(row.kind, RowKind::Skill | RowKind::Skillset)
             && (row.check == Some(CheckState::Checked)
                 || row.initial_check == Some(CheckState::Checked))
     }) {
@@ -1313,78 +1378,12 @@ pub(super) fn rows_for_directory(
     inherited_user: &BTreeSet<SkillKey>,
     repository_target: Option<&Target>,
 ) -> Vec<Row> {
-    let mut skills: BTreeMap<(String, String), (String, String, bool)> = BTreeMap::new();
-    for source in library.sources() {
-        for skill in source
-            .skills()
-            .filter(|skill| skill.validity() == SkillValidity::Valid)
-            .filter(|skill| {
-                library_config.is_visible(&SkillKey::new(
-                    source.key().clone(),
-                    SkillPath::parse(skill.path()).expect("discovered Skill path is valid"),
-                ))
-            })
-        {
-            skills.insert(
-                (source.key().as_str().to_owned(), skill.path().to_owned()),
-                (
-                    skill.name().unwrap_or(skill.path()).to_owned(),
-                    skill.description().unwrap_or("").to_owned(),
-                    library
-                        .resolve(&SkillKey::new(
-                            source.key().clone(),
-                            SkillPath::parse(skill.path()).expect("discovered Skill path is valid"),
-                        ))
-                        .is_some(),
-                ),
-            );
-        }
-    }
-    for enablement in config
-        .enablements()
-        .iter()
-        .filter(|enablement| enablement.directory() == directory.key())
-    {
-        skills
-            .entry((
-                enablement.skill().source().as_str().to_owned(),
-                enablement.skill().path().as_str().to_owned(),
-            ))
-            .or_insert_with(|| {
-                (
-                    enablement
-                        .skill()
-                        .path()
-                        .as_str()
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or("unavailable")
-                        .to_owned(),
-                    "Skill not found or unreadable".to_owned(),
-                    false,
-                )
-            });
-    }
-    for skill in inherited_user {
-        skills
-            .entry((
-                skill.source().as_str().to_owned(),
-                skill.path().as_str().to_owned(),
-            ))
-            .or_insert_with(|| {
-                (
-                    skill
-                        .path()
-                        .as_str()
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or("unavailable")
-                        .to_owned(),
-                    "Enabled for your user account".to_owned(),
-                    false,
-                )
-            });
-    }
+    let skills = directory_skill_inventory(
+        directory,
+        (config, observed),
+        (library, library_config),
+        inherited_user,
+    );
     let mut rows = Vec::new();
     let directory_observation = observed
         .directories()
@@ -1475,7 +1474,9 @@ pub(super) fn rows_for_directory(
                 },
                 available,
                 valid: true,
-                mode: desired.map(Enablement::materialization),
+                mode: desired
+                    .or_else(|| observation.map(|item| item.enablement()))
+                    .map(Enablement::materialization),
                 state: state.to_owned(),
                 details: format!("{source}/{path} · {state}{overlap}"),
                 location_index: None,
@@ -1492,7 +1493,7 @@ pub(super) fn rows_for_directory(
             .and_then(|skill| skill.absolute_path())
             .and_then(|path| std::fs::read_to_string(path.join("SKILL.md")).ok())
             .unwrap_or_default();
-        if let Some(desired) = desired {
+        if let Some(desired) = desired.or_else(|| observation.map(|item| item.enablement())) {
             row.action = initial_target_action(
                 desired.materialization(),
                 observation.map(|observation| observation.state()),
@@ -1518,6 +1519,90 @@ pub(super) fn rows_for_directory(
         model.recompute_group(&group);
     }
     model.rows
+}
+
+type SkillInventory = BTreeMap<(String, String), (String, String, bool)>;
+
+fn directory_skill_inventory(
+    directory: &SkillDirectoryConfig,
+    (config, observed): (&RepositoryConfig, &ObservedState),
+    (library, library_config): (&LibrarySnapshot, &LibraryConfig),
+    inherited_user: &BTreeSet<SkillKey>,
+) -> SkillInventory {
+    let mut skills: BTreeMap<(String, String), (String, String, bool)> = BTreeMap::new();
+    for source in library.sources() {
+        for skill in source
+            .skills()
+            .filter(|skill| skill.validity() == SkillValidity::Valid)
+            .filter(|skill| {
+                library_config.is_visible(&SkillKey::new(
+                    source.key().clone(),
+                    SkillPath::parse(skill.path()).expect("discovered Skill path is valid"),
+                ))
+            })
+        {
+            skills.insert(
+                (source.key().as_str().to_owned(), skill.path().to_owned()),
+                (
+                    skill.name().unwrap_or(skill.path()).to_owned(),
+                    skill.description().unwrap_or("").to_owned(),
+                    library
+                        .resolve(&SkillKey::new(
+                            source.key().clone(),
+                            SkillPath::parse(skill.path()).expect("discovered Skill path is valid"),
+                        ))
+                        .is_some(),
+                ),
+            );
+        }
+    }
+    for enablement in config
+        .enablements()
+        .iter()
+        .chain(observed.enablements().map(|item| item.enablement()))
+        .filter(|enablement| enablement.directory() == directory.key())
+    {
+        skills
+            .entry((
+                enablement.skill().source().as_str().to_owned(),
+                enablement.skill().path().as_str().to_owned(),
+            ))
+            .or_insert_with(|| {
+                (
+                    enablement
+                        .skill()
+                        .path()
+                        .as_str()
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("unavailable")
+                        .to_owned(),
+                    "Skill not found or unreadable".to_owned(),
+                    false,
+                )
+            });
+    }
+    for skill in inherited_user {
+        skills
+            .entry((
+                skill.source().as_str().to_owned(),
+                skill.path().as_str().to_owned(),
+            ))
+            .or_insert_with(|| {
+                (
+                    skill
+                        .path()
+                        .as_str()
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("unavailable")
+                        .to_owned(),
+                    "Enabled for your user account".to_owned(),
+                    false,
+                )
+            });
+    }
+    skills
 }
 
 fn materialization_state(state: &MaterializationState) -> &'static str {
@@ -1567,7 +1652,9 @@ pub(super) fn repository_config_from_rows(
     rows_by_directory: &[Vec<Row>],
 ) -> Result<RepositoryConfig, WorkflowError> {
     let mut enablements = Vec::new();
-    for (directory, rows) in directories.iter().zip(rows_by_directory) {
+    let mut directories = directories.to_vec();
+    for (directory, rows) in directories.iter_mut().zip(rows_by_directory) {
+        super::skillsets::store_directory_choices(directory, rows);
         for row in rows
             .iter()
             .filter(|row| row.kind == RowKind::Skill && row.check == Some(CheckState::Checked))
@@ -1583,14 +1670,12 @@ pub(super) fn repository_config_from_rows(
             ));
         }
     }
-    RepositoryConfig::new(directories.to_vec(), enablements).map_err(|issues| {
-        WorkflowError::InvalidInput {
-            message: issues
-                .into_iter()
-                .map(|issue| format!("{}: {}", issue.path, issue.message))
-                .collect::<Vec<_>>()
-                .join("; "),
-        }
+    RepositoryConfig::new(directories, enablements).map_err(|issues| WorkflowError::InvalidInput {
+        message: issues
+            .into_iter()
+            .map(|issue| format!("{}: {}", issue.path, issue.message))
+            .collect::<Vec<_>>()
+            .join("; "),
     })
 }
 

@@ -10,6 +10,9 @@ use crate::acquisition::LibraryAcquisitionMode;
 use crate::domain::MaterializationKind;
 
 pub fn reduce(model: &mut Model, action: Action) -> Vec<Effect> {
+    if matches!(model.overlay, Overlay::SkillsetEditor(_)) {
+        return reduce_skillset_editor(model, action);
+    }
     if model.overlay == Overlay::Filter {
         match action {
             Action::Input(character) => model.filter.push(character),
@@ -266,10 +269,9 @@ pub fn reduce(model: &mut Model, action: Action) -> Vec<Effect> {
             match intent {
                 RowAction::Select
                     if was_selected
-                        && model
-                            .rows
-                            .get(index)
-                            .is_some_and(|row| row.kind == RowKind::Skill) =>
+                        && model.rows.get(index).is_some_and(|row| {
+                            matches!(row.kind, RowKind::Skill | RowKind::Skillset)
+                        }) =>
                 {
                     return reduce(model, Action::Confirm);
                 }
@@ -386,65 +388,7 @@ pub fn reduce(model: &mut Model, action: Action) -> Vec<Effect> {
             }
         }
         Action::Toggle => toggle_selected(model),
-        Action::SwitchMode => {
-            let mut changed_group = None;
-            if let Some(row) = model.rows.get_mut(model.selected)
-                && row.kind == RowKind::Skill
-            {
-                if model.workspace == Workspace::Target && row.check == Some(CheckState::User) {
-                    if row.available && row.valid {
-                        row.check = Some(CheckState::Checked);
-                        row.mode = Some(MaterializationKind::Linked);
-                        refresh_staged_state(row);
-                        changed_group = row_identity(row).map(str::to_owned);
-                        model.dirty = true;
-                    } else {
-                        model.overlay = Overlay::Notice(
-                            "Cannot link this skill: it is not available as a valid, registered Library skill."
-                                .to_owned(),
-                        );
-                    }
-                } else if !row.available {
-                    return Vec::new();
-                } else if model.workspace == Workspace::Target && row.repository_candidate {
-                    if row.check == Some(CheckState::Repository) {
-                        model.overlay = Overlay::Notice(
-                            "This Skill is repository-owned. Manage its tracking exception in the parent .gitignore."
-                                .to_owned(),
-                        );
-                    } else {
-                        row.check = Some(CheckState::Repository);
-                        row.mode = None;
-                        row.action = "Track in repository".to_owned();
-                        changed_group = row_identity(row).map(str::to_owned);
-                        model.dirty = true;
-                    }
-                } else if model.workspace == Workspace::Target
-                    && row.check == Some(CheckState::Checked)
-                {
-                    row.mode = Some(match row.mode {
-                        Some(MaterializationKind::Linked) => MaterializationKind::Copied,
-                        _ => MaterializationKind::Linked,
-                    });
-                    refresh_staged_state(row);
-                    model.dirty = true;
-                } else if model.workspace == Workspace::Library && row.acquisition_source.is_some()
-                {
-                    row.acquisition_mode = match row.acquisition_mode {
-                        Some(LibraryAcquisitionMode::Move) => Some(LibraryAcquisitionMode::Copy),
-                        Some(LibraryAcquisitionMode::Copy) => Some(LibraryAcquisitionMode::Link),
-                        Some(LibraryAcquisitionMode::Link) => None,
-                        None => Some(LibraryAcquisitionMode::Move),
-                    };
-                    row.acquisition_pending = row.acquisition_mode != row.initial_acquisition_mode;
-                    refresh_library_action(row);
-                    model.dirty = true;
-                }
-            }
-            if let Some(group) = changed_group {
-                model.recompute_group(&group);
-            }
-        }
+        Action::SwitchMode => switch_mode(model),
         Action::NextDirectory | Action::PreviousDirectory => {
             if model.workspace == Workspace::Library {
                 let count = model.host_labels.len();
@@ -538,6 +482,12 @@ pub fn reduce(model: &mut Model, action: Action) -> Vec<Effect> {
         }
         Action::EditDirectory => {
             if model.workspace == Workspace::Library {
+                if model
+                    .selected_row()
+                    .is_some_and(|row| row.kind == RowKind::Skillset)
+                {
+                    return vec![Effect::OpenSkillsetEditor { edit: true }];
+                }
                 let input = model
                     .selected_row()
                     .filter(|row| row.kind == RowKind::Location)
@@ -577,7 +527,7 @@ pub fn reduce(model: &mut Model, action: Action) -> Vec<Effect> {
             if model.workspace == Workspace::Library
                 && !model
                     .selected_row()
-                    .is_some_and(|row| row.kind == RowKind::Location)
+                    .is_some_and(|row| matches!(row.kind, RowKind::Location | RowKind::Skillset))
             {
                 model.overlay =
                     Overlay::Notice("Select a library folder row to remove it.".to_owned());
@@ -588,6 +538,9 @@ pub fn reduce(model: &mut Model, action: Action) -> Vec<Effect> {
         Action::Help => {
             model.overlay = Overlay::Help;
             model.detail_scroll = 0;
+        }
+        Action::NewSkillset if model.workspace == Workspace::Library && model.host_index == 0 => {
+            return vec![Effect::OpenSkillsetEditor { edit: false }];
         }
         Action::RefreshLibrary => {
             if model.workspace == Workspace::Library {
@@ -607,7 +560,9 @@ pub fn reduce(model: &mut Model, action: Action) -> Vec<Effect> {
             {
                 model.overlay = Overlay::Details {
                     title: row.name.clone(),
-                    path: if row.details.is_empty() {
+                    path: if !row.via_skillsets.is_empty() {
+                        format!("{} · via {}", row.details, row.via_skillsets.join(", "))
+                    } else if row.details.is_empty() {
                         row.name.clone()
                     } else {
                         row.details.clone()
@@ -631,6 +586,11 @@ pub fn reduce(model: &mut Model, action: Action) -> Vec<Effect> {
         | Action::SelectSuggestion(_)
         | Action::Input(_)
         | Action::Backspace
+        | Action::NewSkillset
+        | Action::SkillsetFocusName
+        | Action::SkillsetFocusSearch
+        | Action::SkillsetSwitchInput
+        | Action::SkillsetPick(_)
         | Action::CompletePath
         | Action::Escape
         | Action::Undo
@@ -687,56 +647,122 @@ fn select_directory_or_host(model: &mut Model, index: usize, host: bool) -> Vec<
     }]
 }
 
+fn reduce_skillset_editor(model: &mut Model, action: Action) -> Vec<Effect> {
+    if let Overlay::SkillsetEditor(editor) = &mut model.overlay {
+        match action {
+            Action::Confirm if editor.name.trim().is_empty() => {}
+            Action::Confirm => {
+                if let Overlay::SkillsetEditor(editor) =
+                    std::mem::replace(&mut model.overlay, Overlay::None)
+                {
+                    return vec![editor.into_effect()];
+                }
+            }
+            Action::Escape => model.overlay = Overlay::None,
+            action => editor.update(action),
+        }
+    }
+    Vec::new()
+}
+
+fn switch_mode(model: &mut Model) {
+    let Some(row) = model
+        .rows
+        .get_mut(model.selected)
+        .filter(|row| row.kind == RowKind::Skill)
+    else {
+        return;
+    };
+    let target = model.workspace == Workspace::Target;
+    let change = if target {
+        switch_target_mode(row)
+    } else {
+        cycle_library_mode(row)
+    };
+    match change {
+        ModeChange::NoChange => {}
+        ModeChange::Updated => model.dirty = true,
+        ModeChange::UpdateGroup => {
+            let group = row_identity(row).map(str::to_owned);
+            if let Some(group) = group {
+                model.recompute_group(&group);
+            }
+            model.dirty = true;
+        }
+        ModeChange::Notice(message) => model.overlay = Overlay::Notice(message.to_owned()),
+    }
+}
+
+enum ModeChange {
+    NoChange,
+    Updated,
+    UpdateGroup,
+    Notice(&'static str),
+}
+
+fn switch_target_mode(row: &mut Row) -> ModeChange {
+    if row.check == Some(CheckState::User) {
+        if !row.available || !row.valid {
+            return ModeChange::Notice(
+                "Cannot link this skill: it is not available as a valid, registered Library skill.",
+            );
+        }
+        row.check = Some(CheckState::Checked);
+        row.mode = Some(MaterializationKind::Linked);
+        refresh_staged_state(row);
+        return ModeChange::UpdateGroup;
+    }
+    if !row.available {
+        return ModeChange::NoChange;
+    }
+    if row.repository_candidate {
+        return switch_repository_mode(row);
+    }
+    if row.check != Some(CheckState::Checked) && row.via_skillsets.is_empty() {
+        return ModeChange::NoChange;
+    }
+    row.mode = Some(match row.mode {
+        Some(MaterializationKind::Linked) => MaterializationKind::Copied,
+        _ => MaterializationKind::Linked,
+    });
+    refresh_staged_state(row);
+    ModeChange::Updated
+}
+
+fn switch_repository_mode(row: &mut Row) -> ModeChange {
+    if row.check == Some(CheckState::Repository) {
+        return ModeChange::Notice(
+            "This Skill is repository-owned. Manage its tracking exception in the parent .gitignore.",
+        );
+    }
+    row.check = Some(CheckState::Repository);
+    row.mode = None;
+    row.action = "Track in repository".to_owned();
+    ModeChange::UpdateGroup
+}
+
+fn cycle_library_mode(row: &mut Row) -> ModeChange {
+    if !row.available || row.acquisition_source.is_none() {
+        return ModeChange::NoChange;
+    }
+    row.acquisition_mode = match row.acquisition_mode {
+        Some(LibraryAcquisitionMode::Move) => Some(LibraryAcquisitionMode::Copy),
+        Some(LibraryAcquisitionMode::Copy) => Some(LibraryAcquisitionMode::Link),
+        Some(LibraryAcquisitionMode::Link) => None,
+        None => Some(LibraryAcquisitionMode::Move),
+    };
+    row.acquisition_pending = row.acquisition_mode != row.initial_acquisition_mode;
+    refresh_library_action(row);
+    ModeChange::Updated
+}
+
 fn toggle_selected(model: &mut Model) {
     let Some(row) = model.rows.get(model.selected).cloned() else {
         return;
     };
     match row.kind {
-        RowKind::Source => {
-            let Some(identity) = row_identity(&row).map(str::to_owned) else {
-                return;
-            };
-            let eligible = model
-                .rows
-                .iter()
-                .filter(|candidate| {
-                    candidate.kind == RowKind::Skill
-                        && row_identity(candidate) == Some(identity.as_str())
-                        && candidate.valid
-                        && candidate.check != Some(CheckState::User)
-                        && !candidate.repository_candidate
-                })
-                .collect::<Vec<_>>();
-            if eligible.is_empty() {
-                return;
-            }
-            let all_enabled = eligible
-                .iter()
-                .all(|candidate| candidate.check == Some(CheckState::Checked));
-            for candidate in &mut model.rows {
-                if candidate.kind == RowKind::Skill
-                    && row_identity(candidate) == Some(identity.as_str())
-                    && candidate.check != Some(CheckState::User)
-                    && candidate.valid
-                    && !candidate.repository_candidate
-                    && (all_enabled || candidate.available)
-                {
-                    candidate.check = Some(if all_enabled {
-                        CheckState::Unchecked
-                    } else {
-                        CheckState::Checked
-                    });
-                    if model.workspace == Workspace::Target {
-                        update_target_materialization_mode(candidate);
-                        refresh_staged_state(candidate);
-                    } else {
-                        refresh_library_visibility(candidate);
-                    }
-                }
-            }
-            model.recompute_group(&identity);
-            model.dirty = true;
-        }
+        RowKind::Skillset => super::skillsets::toggle_set(model, &row),
+        RowKind::Source => toggle_source(model, &row),
         RowKind::Skill if row.check == Some(CheckState::User) => {
             model.overlay = Overlay::Notice(
                 "Edit in the User tab, or press `m` to link in this repository.".to_owned(),
@@ -774,13 +800,61 @@ fn toggle_selected(model: &mut Model) {
     }
 }
 
+fn eligible_source_child(row: &Row, identity: &str) -> bool {
+    row.kind == RowKind::Skill
+        && row_identity(row) == Some(identity)
+        && row.valid
+        && row.check != Some(CheckState::User)
+        && !row.repository_candidate
+}
+
+fn toggle_source(model: &mut Model, row: &Row) {
+    let Some(identity) = row_identity(row) else {
+        return;
+    };
+    let mut eligible = model
+        .rows
+        .iter()
+        .filter(|candidate| eligible_source_child(candidate, identity))
+        .peekable();
+    if eligible.peek().is_none() {
+        return;
+    }
+    let all_enabled = eligible.all(|candidate| candidate.check == Some(CheckState::Checked));
+    let check = if all_enabled {
+        CheckState::Unchecked
+    } else {
+        CheckState::Checked
+    };
+    for candidate in &mut model.rows {
+        if !eligible_source_child(candidate, identity) {
+            continue;
+        }
+        if all_enabled || candidate.available {
+            update_check(candidate, check, model.workspace);
+        }
+    }
+    model.recompute_group(identity);
+    model.dirty = true;
+}
+
+fn update_check(row: &mut Row, check: CheckState, workspace: Workspace) {
+    row.check = Some(check);
+    if workspace == Workspace::Target {
+        update_target_materialization_mode(row);
+        refresh_staged_state(row);
+    } else {
+        refresh_library_visibility(row);
+    }
+}
+
 fn update_target_materialization_mode(row: &mut Row) {
     if row.check == Some(CheckState::Checked) {
         row.mode = row
             .mode
             .or(row.initial_mode)
             .or(Some(MaterializationKind::Linked));
-    } else {
+    } else if row.via_skillsets.is_empty() {
         row.mode = None;
         if row.inherited_user {
             row.check = Some(CheckState::User);
@@ -788,25 +862,34 @@ fn update_target_materialization_mode(row: &mut Row) {
     }
 }
 
-fn refresh_staged_state(row: &mut Row) {
-    row.action = if row.check != row.initial_check {
-        if row.check == Some(CheckState::Checked) {
-            match row.mode {
-                Some(MaterializationKind::Copied) => "Enable copy".to_owned(),
-                _ => "Enable link".to_owned(),
-            }
-        } else {
-            "Disable".to_owned()
-        }
-    } else if row.check == Some(CheckState::Checked) && row.mode != row.initial_mode {
-        match row.mode {
-            Some(MaterializationKind::Copied) => "Convert to copy".to_owned(),
-            _ => "Convert to link".to_owned(),
-        }
-    } else {
-        row.initial_action.clone()
+pub(super) fn refresh_staged_state(row: &mut Row) {
+    let enabled = row.check == Some(CheckState::Checked) || !row.via_skillsets.is_empty();
+    let initially_enabled =
+        row.initial_check == Some(CheckState::Checked) || row.initial_via_skillset;
+    let action = match (initially_enabled, enabled) {
+        (false, true) if row.mode == Some(MaterializationKind::Copied) => "Enable copy",
+        (false, true) => "Enable link",
+        (true, false) => "Disable",
+        (true, true) => continuing_action(row),
+        (false, false) => row.initial_action.as_str(),
     };
+    row.action = action.to_owned();
 }
+
+fn continuing_action(row: &Row) -> &str {
+    if row.mode != row.initial_mode {
+        return match row.mode {
+            Some(MaterializationKind::Copied) => "Convert to copy",
+            _ => "Convert to link",
+        };
+    }
+    match (row.initial_check, row.check) {
+        (Some(CheckState::Unchecked), Some(CheckState::Checked)) => "Select individually",
+        (Some(CheckState::Checked), Some(CheckState::Unchecked)) => "Remove selection",
+        _ => row.initial_action.as_str(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

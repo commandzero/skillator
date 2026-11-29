@@ -26,7 +26,9 @@ pub(super) fn apply_operation_with(
             expected,
         }
         .publish(item, faults),
-        Operation::Remove { expected } => remove_materialization(item, expected),
+        Operation::Remove { expected, identity } => {
+            remove_materialization(item, expected, *identity)
+        }
         Operation::Recover {
             artifact,
             artifact_expected,
@@ -252,7 +254,9 @@ pub(super) fn stage_bytes(stage: &Path, bytes: &[u8]) -> Result<(), ApplyFailure
 fn remove_materialization(
     item: &PlanItem,
     expected: &EntryFingerprint,
+    identity: Option<EntryIdentity>,
 ) -> Result<(), ApplyFailure> {
+    require_removal_identity(&item.path, identity)?;
     if &fingerprint(&item.path) != expected {
         return Err(ApplyFailure::Changed);
     }
@@ -262,13 +266,26 @@ fn remove_materialization(
         .ok_or_else(|| ApplyFailure::Failed("destination has no parent".to_owned()))?;
     let backup = BackupArtifact::create(parent, &item.path)?;
     backup.capture(&item.path)?;
-    if !backup.matches(expected) {
+    if !backup.matches(expected) || require_removal_identity(&backup.payload, identity).is_err() {
         return restore_changed_removal(&backup, &item.path);
     }
     if let Err(error) = backup.remove_payload() {
         return restore_failed_removal(&backup, &item.path, error);
     }
     backup.cleanup_empty()
+}
+
+pub(super) fn require_removal_identity(
+    path: &Path,
+    identity: Option<EntryIdentity>,
+) -> Result<(), ApplyFailure> {
+    if let Some(expected) = identity {
+        if EntryIdentity::read(path).ok() != Some(expected) {
+            return Err(ApplyFailure::Changed);
+        }
+        crate::skillsets::check_removal_payload(path).map_err(failed)?;
+    }
+    Ok(())
 }
 
 pub(super) struct MaterializationStage<'a> {
@@ -460,4 +477,65 @@ fn read_copy_tree(path: &Path, source: bool, stage: &Path) -> Result<TreeSnapsho
         let _ = remove_any(stage);
         ApplyFailure::Failed(error.to_string())
     })
+}
+
+pub(crate) fn execute_locked(
+    prepared: &mut PreparedPlan,
+    authorization: Authorization,
+    (target, config, library): (&Target, &RepositoryConfig, &LibrarySnapshot),
+) -> ApplyResult {
+    let mut outcomes = Vec::new();
+    let items = std::mem::take(&mut prepared.plan.items);
+    let expected_git = std::mem::take(&mut prepared.git_facts);
+    for item in items {
+        if item.safety == Safety::Blocked {
+            outcomes.push(outcome(&item, Outcome::Blocked, item.reason.clone()));
+            continue;
+        }
+        if item.safety == Safety::Guarded && authorization == Authorization::SafeOnly {
+            outcomes.push(outcome(
+                &item,
+                Outcome::NotAuthorized,
+                "This change needs confirmation; review the path before using --force".to_owned(),
+            ));
+            continue;
+        }
+        let git_matches = mutation_paths(&item).into_iter().flatten().all(|path| {
+            expected_git.get(path).is_some_and(|expected| {
+                expected.as_ref().is_ok_and(|expected| {
+                    target_path_facts(target, path)
+                        .ok()
+                        .is_some_and(|current| git_protection_matches(expected, &current))
+                })
+            })
+        });
+        if !git_matches {
+            outcomes.push(outcome(
+                &item,
+                Outcome::Blocked,
+                "Git status changed or could not be checked; review the changes and retry"
+                    .to_owned(),
+            ));
+            continue;
+        }
+        let result = apply_operation(&item, target.root());
+        outcomes.push(match result {
+            Ok(()) => outcome(&item, Outcome::Applied, "applied".to_owned()),
+            Err(ApplyFailure::Changed) => outcome(
+                &item,
+                Outcome::Blocked,
+                "path changed after planning".to_owned(),
+            ),
+            Err(ApplyFailure::RolledBack(message)) => outcome(&item, Outcome::RolledBack, message),
+            Err(ApplyFailure::RecoveryRequired(message)) => {
+                outcome(&item, Outcome::RecoveryRequired, message)
+            }
+            Err(ApplyFailure::Failed(message)) => outcome(&item, Outcome::Failed, message),
+        });
+    }
+    let final_observed = observe(target, config, library);
+    ApplyResult {
+        outcomes,
+        final_observed,
+    }
 }

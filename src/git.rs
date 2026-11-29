@@ -33,6 +33,12 @@ pub struct PathFacts {
     pub ignore_rule: Option<String>,
 }
 
+impl PathFacts {
+    pub(crate) fn blocks_writes(&self) -> bool {
+        self.tracked || self.staged || self.unmerged
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GitRepository {
     root: PathBuf,

@@ -56,6 +56,11 @@ const TARGET_CONTROLS: &[Control] = &[
 
 const LOCAL_LIBRARY_CONTROLS: &[Control] = &[
     Control {
+        key: "g",
+        label: "new skillset",
+        action: Action::NewSkillset,
+    },
+    Control {
         key: "s",
         label: "save",
         action: Action::Save { fast: false },
@@ -336,7 +341,7 @@ pub(super) fn overlay_controls(overlay: &Overlay) -> &'static [Control] {
         Overlay::DirectoryEditor { .. }
         | Overlay::FollowerEditor(_)
         | Overlay::SourceKeyEditor(_) => APPLY_CANCEL_CONTROLS,
-        Overlay::DirectoryChooser { .. } => CHOOSER_CONTROLS,
+        Overlay::DirectoryChooser { .. } | Overlay::SkillsetEditor(_) => CHOOSER_CONTROLS,
         Overlay::FollowerProbe { .. } => PROBE_CONTROLS,
         Overlay::ConfirmFollowerSync { .. } => FOLLOWER_SYNC_CONTROLS,
         Overlay::FollowerSyncResult { .. } => CLOSE_CONTROLS,

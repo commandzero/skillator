@@ -1,4 +1,6 @@
 //! Library discovery, acquisition, host browsing and follower delivery.
+mod catalog;
+mod saving;
 use super::model::{
     BrowseState, CheckState, Effect, Model, Overlay, Row, RowKind, Scope, SkillInventoryRow,
     Workspace, row_identity, same_row_identity, source_inventory_id,
@@ -13,6 +15,8 @@ use crate::config::{Fingerprint, LibraryConfig, LibraryLocationConfig};
 use crate::domain::{MaterializationKind, SkillKey, SkillPath, SourceKey};
 use crate::library::{LibrarySnapshot, SkillValidity};
 use crate::remote::hosts::{self, HostRegistry, ReplicaInventory};
+use catalog::LibraryCatalog;
+use saving::{LibrarySave, review_library_save};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -701,6 +705,7 @@ pub(super) fn replica_rows(alias: &str, inventory: ReplicaInventory) -> Vec<Row>
     if let Some(warning) = inventory.warning {
         rows.push(Row::diagnostic(warning));
     }
+    rows.extend(super::skillsets::catalog_rows(&inventory.catalog, None));
     let mut by_source: BTreeMap<String, Vec<_>> = BTreeMap::new();
     for skill in inventory.skills {
         by_source
@@ -751,59 +756,6 @@ pub(super) fn replica_rows(alias: &str, inventory: ReplicaInventory) -> Vec<Row>
     rows
 }
 
-fn refresh_local_after_save(
-    paths: &AppPaths,
-    session: &crate::app::LibrarySession,
-    model: &mut Model,
-    hosts: &mut HostUi,
-    refresh: &mut LibraryRefresh,
-) {
-    let snapshot = Arc::new(LibraryWorkflow::snapshot(paths, &session.config));
-    let rows = library_rows(&session.config, &snapshot);
-    refresh.invalidate();
-    refresh.snapshot = Some(snapshot);
-    replace_local_rows(model, hosts, rows);
-}
-
-fn review_library_save(
-    session: &crate::app::LibrarySession,
-    model: &mut Model,
-    config: LibraryConfig,
-    acquisitions: Vec<LibraryAcquisition>,
-    staged: &mut Option<(LibraryConfig, Vec<LibraryAcquisition>)>,
-) {
-    let affected = std::env::current_dir()
-        .ok()
-        .and_then(|directory| TargetWorkflow::load(directory).ok())
-        .filter(|target| !target.first_run)
-        .map(|target| {
-            LibraryWorkflow::affected_references(&session.config, &config, &target.config)
-        })
-        .unwrap_or_default();
-    *staged = (model.dirty || session.first_run).then_some((config, acquisitions));
-    model.overlay = if affected.is_empty()
-        && staged
-            .as_ref()
-            .is_none_or(|(_, acquisitions)| acquisitions.is_empty())
-    {
-        if model.host_index == 0 {
-            Overlay::ConfirmSave
-        } else {
-            Overlay::ConfirmSaveWarning(
-                "Save local changes? Follower inventory is read-only. Only local Library and host registry changes can be saved.\ny/Enter save · n/Esc return".to_owned(),
-            )
-        }
-    } else {
-        let count = staged
-            .as_ref()
-            .map_or(0, |(_, acquisitions)| acquisitions.len());
-        Overlay::ConfirmSaveWarning(format!(
-            "Save library changes? {count} skills to add to the library. The current repository will no longer be able to find {} enabled skills.\ny/Enter proceed · n/Esc return",
-            affected.len(),
-        ))
-    };
-}
-
 pub(super) fn load_library_for_tui(
     paths: &AppPaths,
 ) -> Result<(crate::app::LibrarySession, Option<String>), WorkflowError> {
@@ -828,6 +780,7 @@ pub(super) fn run_library_once(
     terminal: &mut AppTerminal,
 ) -> Result<Navigation, WorkflowError> {
     let (mut session, mut library_error) = load_library_for_tui(paths)?;
+    let catalog = Rc::new(RefCell::new(LibraryCatalog::load(paths)));
     let mut cached = browsing.library.take();
     let reused = cached.as_ref().is_some_and(|view| {
         view.session.fingerprint == session.fingerprint && view.error == library_error
@@ -892,6 +845,11 @@ pub(super) fn run_library_once(
             model.unavailable = hosts.registry_error.clone();
         }
     }
+    catalog.borrow().refresh_rows(
+        &mut model,
+        &mut hosts.borrow_mut(),
+        refresh.borrow().snapshot.as_deref(),
+    );
     if library_error.is_none() {
         let mut refresh = refresh.borrow_mut();
         if let Err(error) = refresh.collect(paths) {
@@ -904,12 +862,51 @@ pub(super) fn run_library_once(
     }
     let tick_hosts = hosts.clone();
     let tick_refresh = refresh.clone();
+    let tick_catalog = catalog.clone();
     let mut staged: Option<(LibraryConfig, Vec<LibraryAcquisition>)> = None;
     let mut pending_switch: Option<(Scope, Option<usize>)> = None;
     let (exit, mut exited_model) = run_interactive_with_tick(
         terminal,
         model,
         |model, effect| match effect {
+            Effect::OpenSkillsetEditor { edit } => {
+                let catalog = catalog.borrow();
+                if let Err(error) = catalog.editable(model) {
+                    model.overlay = Overlay::Notice(error);
+                    return Ok(None);
+                }
+                let existing = edit
+                    .then(|| {
+                        model
+                            .selected_row()
+                            .and_then(|row| row.skillset_id.as_ref())
+                            .and_then(|id| catalog.staged.get(id))
+                    })
+                    .flatten();
+                let snapshot = LibraryWorkflow::snapshot(paths, &working_config);
+                model.overlay = Overlay::SkillsetEditor(Box::new(super::skillsets::Editor::new(
+                    existing, &snapshot,
+                )));
+                Ok(None)
+            }
+            Effect::StageSkillset { id, name, members } => {
+                let mut catalog = catalog.borrow_mut();
+                let previous = catalog.staged.clone();
+                if let Err(error) = catalog
+                    .editable(model)
+                    .and_then(|()| catalog.staged.edit(id.as_ref(), name, members).map(|_| ()))
+                {
+                    model.overlay = Overlay::Notice(error);
+                    return Ok(None);
+                }
+                model.dirty |= previous != catalog.staged;
+                catalog.refresh_rows(
+                    model,
+                    &mut hosts.borrow_mut(),
+                    refresh.borrow().snapshot.as_deref(),
+                );
+                Ok(None)
+            }
             Effect::StartFollowerProbe(name) => {
                 let mut hosts = hosts.borrow_mut();
                 let Some(registry) = hosts.registry.as_ref() else {
@@ -1016,6 +1013,10 @@ pub(super) fn run_library_once(
                     let rows = initial_library_model(&session, refresh.snapshot.as_deref()).rows;
                     model.dirty = false;
                     replace_local_rows(model, &mut hosts, rows);
+                    *catalog.borrow_mut() = LibraryCatalog::load(paths);
+                    catalog
+                        .borrow()
+                        .refresh_rows(model, &mut hosts, refresh.snapshot.as_deref());
                     refresh.request(paths, &working_config);
                 }
                 if save {
@@ -1025,7 +1026,12 @@ pub(super) fn run_library_once(
                     }
                     let config = library_config_from_rows(&working_config, &hosts.local_rows)?;
                     let acquisitions = library_acquisitions_from_rows(&hosts.local_rows);
-                    review_library_save(&session, model, config, acquisitions, &mut staged);
+                    review_library_save(
+                        &session,
+                        model,
+                        (config, acquisitions, catalog.borrow().dirty()),
+                        &mut staged,
+                    );
                     pending_switch = Some((destination, host_to));
                     return Ok(None);
                 }
@@ -1036,142 +1042,18 @@ pub(super) fn run_library_once(
                 Ok(Some(InteractionExit::Scope(destination)))
             }
             Effect::Quit { status } => Ok(Some(InteractionExit::Exit(status))),
-            Effect::PrepareSave { fast } => {
-                if model.host_index == 0 {
-                    hosts.borrow_mut().local_rows = model.rows.clone();
-                }
-                let local_rows = hosts.borrow().local_rows.clone();
-                let config = library_config_from_rows(&working_config, &local_rows)?;
-                let acquisitions = library_acquisitions_from_rows(&local_rows);
-                if fast
-                    && acquisitions.is_empty()
-                    && library_fast_save_is_safe(&session.config, &config)
-                {
-                    let mut outcomes = Vec::new();
-                    if model.dirty || session.first_run {
-                        LibraryWorkflow::save_with_acquisitions(
-                            paths,
-                            &session,
-                            &config,
-                            &acquisitions,
-                            true,
-                        )?;
-                        session = LibraryWorkflow::load(paths)?;
-                        working_config = session.config.clone();
-                        refresh_local_after_save(
-                            paths,
-                            &session,
-                            model,
-                            &mut hosts.borrow_mut(),
-                            &mut refresh.borrow_mut(),
-                        );
-                        model.dirty = false;
-                        outcomes.push("Library inventory: saved");
-                    } else {
-                        outcomes.push("Library inventory: unchanged");
-                    }
-                    let mut hosts = hosts.borrow_mut();
-                    if hosts.registry.as_ref().is_some_and(HostRegistry::dirty) {
-                        if let Err(error) = hosts.save_registry() {
-                            model.overlay = Overlay::Diagnostic {
-                                title: "Host registry save failed".to_owned(),
-                                body: format!("{}.\n\n{error}", outcomes.join(" · ")),
-                            };
-                            return Ok(None);
-                        }
-                        model.host_dirty = false;
-                    }
-                    if hosts.offer_initial_sync(model) {
-                        return Ok(None);
-                    }
-                    Ok(Some(InteractionExit::Exit(0)))
-                } else {
-                    review_library_save(&session, model, config, acquisitions, &mut staged);
-                    Ok(None)
-                }
+            effect @ (Effect::PrepareSave { .. } | Effect::CommitSave) => LibrarySave {
+                paths,
+                session: &mut session,
+                working: &mut working_config,
+                staged: &mut staged,
+                pending_switch: &mut pending_switch,
+                error: library_error.as_deref(),
+                hosts: &hosts,
+                refresh: &refresh,
+                catalog: &catalog,
             }
-            Effect::CommitSave => {
-                let mut outcomes = Vec::new();
-                let mut local_failed = false;
-                if let Some((config, acquisitions)) = staged.take() {
-                    match LibraryWorkflow::save_with_acquisitions(
-                        paths,
-                        &session,
-                        &config,
-                        &acquisitions,
-                        true,
-                    ) {
-                        Ok(_) => {
-                            session = LibraryWorkflow::load(paths)?;
-                            working_config = session.config.clone();
-                            refresh_local_after_save(
-                                paths,
-                                &session,
-                                model,
-                                &mut hosts.borrow_mut(),
-                                &mut refresh.borrow_mut(),
-                            );
-                            model.dirty = false;
-                            outcomes.push("Library inventory: saved".to_owned());
-                        }
-                        Err(error) => {
-                            staged = Some((config, acquisitions));
-                            outcomes.push(format!("Library inventory: failed ({error})"));
-                            local_failed = true;
-                        }
-                    }
-                } else {
-                    outcomes.push("Library inventory: unchanged".to_owned());
-                }
-                if hosts.borrow().registry.is_some() {
-                    match hosts.borrow_mut().save_registry() {
-                        Ok(saved) => {
-                            model.host_dirty = false;
-                            outcomes.push(
-                                if saved {
-                                    "Host registry: saved"
-                                } else {
-                                    "Host registry: unchanged"
-                                }
-                                .to_owned(),
-                            );
-                        }
-                        Err(error) => outcomes.push(format!("Host registry: failed ({error})")),
-                    }
-                } else {
-                    outcomes.push("Host registry: unavailable".to_owned());
-                }
-                let failure = local_failed || model.host_dirty;
-                model.overlay = if failure {
-                    Overlay::Diagnostic {
-                        title: "Library save failed".to_owned(),
-                        body: outcomes.join("\n\n"),
-                    }
-                } else {
-                    Overlay::Notice(outcomes.join(" · "))
-                };
-                if failure {
-                    pending_switch = None;
-                    Ok(None)
-                } else if !hosts.borrow().initial_sync.is_empty() {
-                    model.overlay = Overlay::None;
-                    hosts.borrow_mut().offer_initial_sync(model);
-                    Ok(None)
-                } else if let Some((destination, host_to)) = pending_switch.take() {
-                    if let Some(index) = host_to {
-                        hosts
-                            .borrow_mut()
-                            .select_host(model, index, library_error.as_deref());
-                        Ok(None)
-                    } else {
-                        Ok(Some(InteractionExit::Scope(destination)))
-                    }
-                } else if model.exit_after_save {
-                    Ok(Some(InteractionExit::Exit(0)))
-                } else {
-                    Ok(None)
-                }
-            }
+            .apply(model, effect),
             Effect::CancelSave => {
                 staged = None;
                 pending_switch = None;
@@ -1201,6 +1083,10 @@ pub(super) fn run_library_once(
                 };
                 model.dirty = false;
                 replace_local_rows(model, &mut hosts, rows);
+                *catalog.borrow_mut() = LibraryCatalog::load(paths);
+                catalog
+                    .borrow()
+                    .refresh_rows(model, &mut hosts, refresh.snapshot.as_deref());
                 if model.host_index >= model.host_labels.len() {
                     hosts.select_host(model, 0, library_error.as_deref());
                 } else {
@@ -1276,6 +1162,20 @@ pub(super) fn run_library_once(
                 Ok(None)
             }
             Effect::DeleteDirectory => {
+                if let Some(id) = model.selected_row().and_then(|row| row.skillset_id.clone()) {
+                    let mut catalog = catalog.borrow_mut();
+                    if let Err(error) = catalog.editable(model) {
+                        model.overlay = Overlay::Notice(error);
+                    } else if catalog.staged.delete(&id) {
+                        model.dirty = true;
+                        catalog.refresh_rows(
+                            model,
+                            &mut hosts.borrow_mut(),
+                            refresh.borrow().snapshot.as_deref(),
+                        );
+                    }
+                    return Ok(None);
+                }
                 let Some(index) = model
                     .selected_row()
                     .filter(|row| row.kind == RowKind::Location)
@@ -1307,6 +1207,11 @@ pub(super) fn run_library_once(
                 changed = true;
             }
             changed |= refresh.apply(model, &mut hosts);
+            if changed {
+                tick_catalog
+                    .borrow()
+                    .refresh_rows(model, &mut hosts, refresh.snapshot.as_deref());
+            }
             Ok(changed)
         },
     )?;
@@ -1606,10 +1511,6 @@ fn library_acquisitions_from_rows(rows: &[Row]) -> Vec<LibraryAcquisition> {
             ))
         })
         .collect()
-}
-
-fn library_fast_save_is_safe(original: &LibraryConfig, staged: &LibraryConfig) -> bool {
-    original == staged
 }
 
 #[cfg(test)]

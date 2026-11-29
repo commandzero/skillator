@@ -19,6 +19,7 @@ pub struct PreparedUserScopeSave {
     library: LibrarySnapshot,
     prepared: PreparedPlan,
     diagnostics: Vec<ReportDiagnostic>,
+    skillsets: Option<SkillsetScopePlan>,
 }
 
 impl PreparedUserScopeSave {
@@ -32,7 +33,13 @@ impl PreparedUserScopeSave {
         CliSave {
             transaction: CliSave::transaction(
                 &self.prepared,
-                (&self.target, &self.staged, &self.library),
+                (
+                    &self.target,
+                    self.skillsets
+                        .as_ref()
+                        .map_or(&self.staged, SkillsetScopePlan::config),
+                    &self.library,
+                ),
                 ConfigurationEdit {
                     path: &path,
                     bytes: bytes.as_bytes(),
@@ -43,7 +50,7 @@ impl PreparedUserScopeSave {
             diagnostics: self.diagnostics,
             configuration_action: None,
         }
-        .commit()
+        .commit(self.skillsets.as_ref())
     }
 
     pub fn plan(&self) -> &Plan {
@@ -72,6 +79,9 @@ impl PreparedUserScopeSave {
             report.status = ReportStatus::NotConverged;
             report.exit_status = 1;
         }
+        if let Some(scope) = &self.skillsets {
+            scope.complete_report(&mut report);
+        }
         report
     }
 
@@ -94,6 +104,53 @@ impl PreparedUserScopeSave {
 }
 
 impl UserScopeWorkflow {
+    pub(crate) fn sync(paths: &AppPaths, mode: SyncMode) -> Result<CommandReport, WorkflowError> {
+        let session = Self::load(paths)?;
+        if session.first_run {
+            return Ok(simple_report(
+                session.target.root().to_owned(),
+                mode,
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+        run_scope_sync(
+            paths,
+            &session.target,
+            (&session.config, &session.fingerprint),
+            mode,
+        )
+    }
+
+    pub(crate) fn mutate_skillset(
+        paths: &AppPaths,
+        edit: ScopeSkillsetEdit<'_>,
+        mode: SyncMode,
+    ) -> Result<CommandReport, WorkflowError> {
+        let session = Self::load(paths)?;
+        let (staged, id) = skillset_scope::set_skillset_selection(paths, &session.config, edit)?;
+        if session.first_run && !edit.enable {
+            let mut report = simple_report(
+                session.target.root().to_owned(),
+                mode,
+                Vec::new(),
+                Vec::new(),
+            );
+            skillset_catalog::describe_selection(&mut report, edit.selector, &id);
+            return Ok(report);
+        }
+        let prepared = Self::prepare_save(paths, &session, staged)?;
+        let mut report = match mode {
+            SyncMode::Check => prepared.check(),
+            SyncMode::Apply { force } if prepared.rejects_apply(force) => {
+                prepared.rejected_apply_report()
+            }
+            SyncMode::Apply { force } => prepared.commit_cli(force)?,
+        };
+        skillset_catalog::describe_selection(&mut report, edit.selector, &id);
+        Ok(report)
+    }
+
     pub fn inspect(paths: &AppPaths) -> Result<ScopeEnablementsReport, WorkflowError> {
         let session = Self::load(paths)?;
         if session.first_run {
@@ -106,10 +163,11 @@ impl UserScopeWorkflow {
             });
         }
         let (library, diagnostics) = load_library_snapshot(paths)?;
+        let effective = inspect_effective_scope(paths, &session.target, &session.config);
         Ok(scope_enablements_report(
             "user",
-            (&session.target, &session.config),
-            crate::target::observe(&session.target, &session.config, &library),
+            (&session.target, &session.config, &effective),
+            crate::target::observe(&session.target, &effective.config, &library),
             diagnostics,
         ))
     }
@@ -148,7 +206,26 @@ impl UserScopeWorkflow {
         staged: RepositoryConfig,
     ) -> Result<PreparedUserScopeSave, WorkflowError> {
         let (library, diagnostics) = load_library_snapshot(paths)?;
-        let prepared = prepare_transition(&session.target, &session.config, &staged, &library)?;
+        let locks = TargetLocks::acquire(&[&session.target])?;
+        let skillsets = SkillsetScopePlan::prepare(
+            paths,
+            &session.target,
+            (&session.config, &staged),
+            &library,
+        );
+        let exceptions = &RepositorySkillExceptions::new();
+        let prepared = if let Some(scope) = &skillsets {
+            scope.reconciliation(&session.target, (&library, exceptions), locks)?
+        } else {
+            prepare_transition_with_locks_and_repository_skills(
+                &session.target,
+                &session.config,
+                &staged,
+                &library,
+                exceptions,
+                locks,
+            )?
+        };
         Ok(PreparedUserScopeSave {
             target: session.target.clone(),
             staged,
@@ -156,31 +233,47 @@ impl UserScopeWorkflow {
             library,
             prepared,
             diagnostics,
+            skillsets,
         })
     }
 
     pub fn commit_save(
         paths: &AppPaths,
-        prepared: PreparedUserScopeSave,
+        mut prepared: PreparedUserScopeSave,
         authorization: Authorization,
     ) -> Result<CommandReport, WorkflowError> {
         let path = paths.user_config();
         validate_target_config_path(&prepared.target, &path, "User account")?;
+        if let Some(scope) = &prepared.skillsets {
+            scope.revalidate()?;
+        }
         save_repository(&path, &prepared.staged, &prepared.expected).map_err(save_error)?;
-        let result = execute(
-            prepared.prepared,
-            authorization,
-            &prepared.target,
-            &prepared.staged,
-            &prepared.library,
-        );
         let mut diagnostics = prepared.diagnostics;
-        Ok(report_apply(
+        let result = if let Some(scope) = &prepared.skillsets {
+            scope.run(
+                (&mut prepared.prepared, authorization),
+                (&prepared.target, &prepared.library),
+                &mut diagnostics,
+            )?
+        } else {
+            execute(
+                prepared.prepared,
+                authorization,
+                &prepared.target,
+                &prepared.staged,
+                &prepared.library,
+            )
+        };
+        let mut report = report_apply(
             prepared.target.root(),
             &result,
             authorization == Authorization::AllGuarded,
             &mut diagnostics,
-        ))
+        );
+        if let Some(scope) = &prepared.skillsets {
+            scope.complete_report(&mut report);
+        }
+        Ok(report)
     }
 
     pub fn mutate_enablement(
@@ -201,7 +294,7 @@ impl UserScopeWorkflow {
             return Ok(report);
         }
         let staged = stage_enablement(
-            paths,
+            (paths, &session.target),
             &session.config,
             selector,
             EnablementEdit {

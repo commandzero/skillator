@@ -31,16 +31,34 @@ impl<'a> CliSave<'a> {
         }
     }
 
-    pub(super) fn commit(mut self) -> Result<CommandReport, WorkflowError> {
+    pub(super) fn commit(
+        mut self,
+        scope: Option<&SkillsetScopePlan>,
+    ) -> Result<CommandReport, WorkflowError> {
+        if let Some(scope) = scope {
+            scope.revalidate()?;
+        }
         let result = self.transaction.run().map_err(save_error)?;
         let root = self.transaction.target.root();
         let force = self.transaction.authorization == Authorization::AllGuarded;
+        if let Some(scope) = scope
+            && result.committed
+        {
+            scope.persist(
+                self.transaction.target,
+                &result.apply,
+                &mut self.diagnostics,
+            );
+        }
         let mut report = if result.committed {
             report_apply(root, &result.apply, force, &mut self.diagnostics)
         } else {
             report_aborted(root, &result.apply, &mut self.diagnostics)
         };
         self.add_configuration_change(&mut report, &result);
+        if let Some(scope) = scope {
+            scope.complete_report(&mut report);
+        }
         add_recovery_diagnostics(&mut report, result.recovery);
         report
             .diagnostics
@@ -91,7 +109,13 @@ impl TargetStatePlanner {
         let report = CliSave {
             transaction: CliSave::transaction(
                 &self.prepared,
-                (&self.target, &self.desired, &self.library),
+                (
+                    &self.target,
+                    self.skillsets
+                        .as_ref()
+                        .map_or(&self.desired, SkillsetScopePlan::config),
+                    &self.library,
+                ),
                 ConfigurationEdit {
                     path: &path,
                     bytes: &self.configuration_bytes,
@@ -102,7 +126,7 @@ impl TargetStatePlanner {
             diagnostics: std::mem::take(&mut self.diagnostics),
             configuration_action: Some("write_target_configuration"),
         }
-        .commit()?;
+        .commit(self.skillsets.as_ref())?;
         if report.exit_status == 0 {
             register_target(paths, &self.target)?;
         }

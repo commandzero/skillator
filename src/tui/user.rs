@@ -27,20 +27,47 @@ pub(super) fn load_user_for_tui(
     }
 }
 
-pub(super) fn user_enabled_skills(config: &RepositoryConfig) -> BTreeSet<SkillKey> {
-    config
+pub(super) fn user_enabled_skills(session: &UserScopeSession) -> BTreeSet<SkillKey> {
+    let mut skills = session
+        .config
         .enablements()
         .iter()
         .map(|enablement| enablement.skill().clone())
-        .collect()
+        .collect::<BTreeSet<_>>();
+    if session.config.has_skillsets()
+        && let Ok(state) = crate::skillsets::StateSession::load(&session.target)
+    {
+        skills.extend(applied_group_members(session, &state.state));
+    }
+    skills
+}
+
+fn applied_group_members<'a>(
+    session: &'a UserScopeSession,
+    state: &'a crate::skillsets::ScopeState,
+) -> impl Iterator<Item = SkillKey> + 'a {
+    state
+        .entries
+        .iter()
+        .filter(|entry| {
+            state.memberships.iter().any(|set| {
+                set.directory == entry.directory
+                    && set.members.contains(&entry.skill)
+                    && session.config.skill_directories().iter().any(|directory| {
+                        directory.key() == &set.directory && directory.skillsets().contains(&set.id)
+                    })
+            }) && entry.path(&session.target).join("SKILL.md").is_file()
+        })
+        .map(|entry| entry.skill.clone())
 }
 
 pub(super) fn tabs(
     session: &UserScopeSession,
+    effective: &RepositoryConfig,
     library: &LibrarySnapshot,
     library_config: &LibraryConfig,
 ) -> Vec<TargetTab> {
-    let observed = observe(&session.target, &session.config, library);
+    let observed = observe(&session.target, effective, library);
     session
         .config
         .skill_directories()

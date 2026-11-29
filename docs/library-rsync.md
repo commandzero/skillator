@@ -143,6 +143,12 @@ Remote replica inspection is read-only. Skillator validates its complete UTF-8 r
 
 Other library locations, checkouts, home siblings, configurations, and user materializations are untouched. The marker is protected from rsync deletion. Content comparison uses checksums, so equal-size/equal-timestamp edits are still replaced. There is no background watcher.
 
+### Skillsets on followers
+
+Library push and pull deliver saved Skillset definitions alongside skill content. Edit definitions on the leader. The follower catalog is read-only and can be inspected with `skillator library skillset list` or from the Library TUI. Users on each follower choose their own active Skillsets for User and Repo directories. They can run `skillator sync user` or `skillator sync target` after delivery to apply changed membership in the chosen scope.
+
+Run `skillator library rsync --hosts dev` on the leader to push to a configured `dev` follower, or run `skillator library rsync` on a configured follower to pull. The next complete delivery reflects renamed and deleted definitions. Active selections use stable identifiers, so renamed definitions stay selected. A deleted definition stays visible as unavailable wherever it was enabled, and users can disable it by identifier.
+
 ## Preview, reports, and retry
 
 `--check` prepares a temporary leader export but performs no persistent library, replica, marker, or configuration writes. Missing replicas are reported as pending without creating them. Fresh export directory timestamps and marker timestamps do not produce false pending changes; internal link timestamps are preserved from the source. Validated exports are removed after previews and pulls, including transfer failure.

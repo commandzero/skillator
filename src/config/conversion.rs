@@ -59,8 +59,16 @@ pub(super) fn convert_target_map(raw: RawTargetMap) -> Result<RepositoryConfig, 
                 continue;
             }
         };
-        enablements.extend(convert_target_skills(&key, target.skills, &mut issues));
-        directories.push(SkillDirectoryConfig::new(key, path, target.label));
+        let direct = convert_target_skills(&key, target.skills, &mut issues);
+        let mut directory = SkillDirectoryConfig::new(key, path, target.label);
+        convert_skillset_preferences(
+            &mut directory,
+            (target.skillsets, target.skill_modes),
+            &direct,
+            &mut issues,
+        );
+        enablements.extend(direct);
+        directories.push(directory);
     }
     let candidate = RepositoryConfig {
         skill_directories: directories,
@@ -72,6 +80,38 @@ pub(super) fn convert_target_map(raw: RawTargetMap) -> Result<RepositoryConfig, 
     } else {
         Err(issues)
     }
+}
+
+fn convert_skillset_preferences(
+    directory: &mut SkillDirectoryConfig,
+    (selections, modes): (Vec<SkillsetId>, Vec<RawSkillMode>),
+    direct: &[Enablement],
+    issues: &mut Vec<ConfigIssue>,
+) {
+    let key = directory.key();
+    let selection_count = selections.len();
+    let unique_selections: BTreeSet<_> = selections.into_iter().collect();
+    if unique_selections.len() != selection_count {
+        issue(
+            issues,
+            format!("{key}.skillsets"),
+            "duplicate Skillset selection",
+        );
+    }
+    let mut unique_modes = BTreeMap::new();
+    for raw in modes {
+        let skill = SkillKey::new(raw.source, raw.path);
+        let is_direct = direct.iter().any(|entry| entry.skill() == &skill);
+        if unique_modes.insert(skill, raw.mode).is_some() || is_direct {
+            issue(
+                issues,
+                format!("{key}.skill_modes"),
+                "more than one mode for a Skill",
+            );
+        }
+    }
+    directory.skillsets = unique_selections;
+    directory.skill_modes = unique_modes;
 }
 
 pub(super) fn issue(
@@ -310,12 +350,10 @@ fn validate_enablement_relationships(
     }
 }
 
-fn overlaps_protected_path(path: &str) -> bool {
-    path == ".git"
-        || path.starts_with(".git/")
-        || path == ".agents/skillator.yaml"
-        || ".agents/skillator.yaml".starts_with(&format!("{path}/"))
-        || path.starts_with(".agents/skillator.yaml/")
+pub(super) fn overlaps_protected_path(path: &str) -> bool {
+    [".git", ".agents/skillator.yaml", SKILLSET_STATE_PATH]
+        .iter()
+        .any(|protected| paths_overlap(path, protected))
 }
 
 fn convert_hidden_skill(

@@ -13,6 +13,7 @@ pub mod library;
 mod materialization;
 pub mod reconcile;
 mod remote;
+mod skillsets;
 pub mod target;
 pub mod tui;
 

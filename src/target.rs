@@ -454,7 +454,7 @@ fn read_children_stable_with(
     }
 }
 
-fn inspect_control_file(
+pub(crate) fn inspect_control_file(
     target: &Target,
     relative: &Path,
     facts: Option<&PathFacts>,
@@ -467,14 +467,7 @@ fn inspect_control_file(
     let state = match fs::symlink_metadata(&path) {
         Ok(metadata) if !metadata.is_file() => ControlFileState::WrongKind,
         Ok(_) => match fs::read(&path) {
-            Ok(bytes) if bytes == expected_content => ControlFileState::Canonical,
-            Ok(bytes)
-                if std::str::from_utf8(&bytes)
-                    .is_ok_and(|content| !content.contains(CONTROL_FILE_EXCEPTIONS)) =>
-            {
-                ControlFileState::PrefixRequired
-            }
-            Ok(_) => ControlFileState::Modified,
+            Ok(bytes) => classify_control_bytes(&bytes, expected_content),
             Err(_) => ControlFileState::Uninspectable,
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => ControlFileState::Missing,
@@ -488,7 +481,28 @@ fn inspect_control_file(
     )
 }
 
-fn control_file_content(
+fn classify_control_bytes(bytes: &[u8], expected: &[u8]) -> ControlFileState {
+    if bytes == expected {
+        return ControlFileState::Canonical;
+    }
+    if old_skillset_control(bytes, expected) {
+        return ControlFileState::PrefixRequired;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(content) if !content.contains(CONTROL_FILE_EXCEPTIONS) => {
+            ControlFileState::PrefixRequired
+        }
+        _ => ControlFileState::Modified,
+    }
+}
+
+fn old_skillset_control(bytes: &[u8], expected: &[u8]) -> bool {
+    const STATE_RULE: &str = "\nskillator-state.yaml\n";
+    std::str::from_utf8(expected)
+        .is_ok_and(|expected| expected.replacen(STATE_RULE, "\n", 1).as_bytes() == bytes)
+}
+
+pub(crate) fn control_file_content(
     entries: &BTreeSet<PathBuf>,
     parent: &Path,
     existing: Option<&[u8]>,

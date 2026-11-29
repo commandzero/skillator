@@ -48,6 +48,7 @@ pub fn action_for_key(key: KeyEvent) -> Option<Action> {
         (KeyCode::Char('q'), false) => Some(Action::Quit),
         (KeyCode::Char('t'), false) => Some(Action::ChangeTarget),
         (KeyCode::Char('a'), false) => Some(Action::AddDirectory),
+        (KeyCode::Char('g'), false) => Some(Action::NewSkillset),
         (KeyCode::Char('e'), false) => Some(Action::EditDirectory),
         (KeyCode::Char('d'), false) => Some(Action::DeleteDirectory),
         (KeyCode::Char('r'), false) => Some(Action::RefreshLibrary),
@@ -134,6 +135,9 @@ fn common_prefix<'a>(mut values: impl Iterator<Item = &'a str>) -> String {
 }
 
 pub(super) fn action_for_model_key(model: &Model, key: KeyEvent) -> Option<Action> {
+    if let Overlay::SkillsetEditor(editor) = &model.overlay {
+        return editor.key_action(key);
+    }
     if matches!(
         model.overlay,
         Overlay::Filter
