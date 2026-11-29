@@ -20,8 +20,8 @@ mod reports;
 use reports::*;
 mod cli_save;
 mod skillset_scope;
-use skillset_scope::SkillsetScopePlan;
 pub(crate) use skillset_scope::inspect_effective_scope;
+use skillset_scope::{ScopeConfiguration, SkillsetScopePlan};
 mod skillset_catalog;
 pub(crate) use skillset_catalog::{CatalogEdit, SkillsetList, SkillsetListEntry, SkillsetWorkflow};
 pub(crate) use skillset_scope::ScopeSkillsetEdit;
@@ -284,9 +284,13 @@ fn run_scope_sync(
                 } else {
                     Authorization::SafeOnly
                 };
+                let configuration = ScopeConfiguration {
+                    publication: None,
+                    source: Some((&config_path, expected)),
+                };
                 let result = scope.run(
                     (&mut prepared, authorization),
-                    (target, &library, None),
+                    (target, &library, configuration),
                     &mut diagnostics,
                 )?;
                 report_apply(target.root(), &result, force, &mut diagnostics)
@@ -667,19 +671,23 @@ impl TargetStatePlanner {
 
     fn reconcile_configuration(
         &mut self,
-        config_path: &Path,
+        (config_path, source): (&Path, Option<(&Path, &Fingerprint)>),
         authorization: Authorization,
     ) -> Result<CommandReport, WorkflowError> {
         let mut diagnostics = std::mem::take(&mut self.diagnostics);
         let result = if let Some(scope) = &self.skillsets {
-            let configuration = ConfigurationEdit {
+            let edit = ConfigurationEdit {
                 path: config_path,
                 bytes: &self.configuration_bytes,
                 expected: &self.configuration_expected,
             };
+            let configuration = ScopeConfiguration {
+                publication: Some(edit),
+                source,
+            };
             scope.run(
                 (&mut self.prepared, authorization),
-                (&self.target, &self.library, Some(configuration)),
+                (&self.target, &self.library, configuration),
                 &mut diagnostics,
             )?
         } else {
@@ -687,6 +695,7 @@ impl TargetStatePlanner {
                 &mut self.prepared,
                 authorization,
                 (&self.target, &self.desired, &self.library),
+                || Ok(()),
             )
         };
         Ok(report_apply(
@@ -724,7 +733,7 @@ impl TargetStatePlanner {
             .map_err(save_error)?;
         }
 
-        let mut report = self.reconcile_configuration(&config_path, authorization)?;
+        let mut report = self.reconcile_configuration((&config_path, source), authorization)?;
         if configuration_changed {
             report.changes.push(ReportChange {
                 path: LOCAL_TARGET_CONFIG.to_owned(),

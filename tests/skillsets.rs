@@ -310,6 +310,38 @@ fn recovery_retains_ownership_until_a_disabled_entry_can_be_removed() {
 }
 
 #[test]
+fn sync_forgets_ownership_of_an_absent_retired_entry() {
+    let fixture = Fixture::new();
+    fixture.create("development", &["local/library:tdd"]);
+    fixture.command(&["user", "skillset", "enable", "development"], 0);
+    let metadata = fixture.home.path().join(".agents/skillator-state.yaml");
+    assert!(
+        fs::read_to_string(&metadata)
+            .unwrap()
+            .contains(".agents/skills/tdd")
+    );
+    fs::remove_file(entry(fixture.home.path(), "tdd")).unwrap();
+    fixture.command(
+        &[
+            "library",
+            "skillset",
+            "edit",
+            "development",
+            "--remove",
+            "local/library:tdd",
+        ],
+        0,
+    );
+
+    fixture.command(&["sync", "user"], 0);
+    assert!(
+        !fs::read_to_string(&metadata)
+            .unwrap()
+            .contains(".agents/skills/tdd")
+    );
+}
+
+#[test]
 fn invalid_or_tracked_ownership_state_cannot_authorize_removal() {
     let fixture = Fixture::new();
     fixture.create("development", &["local/library:tdd"]);

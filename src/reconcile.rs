@@ -416,7 +416,12 @@ pub fn execute(
     config: &RepositoryConfig,
     library: &LibrarySnapshot,
 ) -> ApplyResult {
-    execute_locked(&mut prepared, authorization, (target, config, library))
+    execute_locked(
+        &mut prepared,
+        authorization,
+        (target, config, library),
+        || Ok(()),
+    )
 }
 
 fn git_protection_matches(expected: &PathFacts, current: &PathFacts) -> bool {

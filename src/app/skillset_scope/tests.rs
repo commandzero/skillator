@@ -1,5 +1,5 @@
 use super::*;
-use crate::reconcile::{Checkpoint, on_next_checkpoint};
+use crate::reconcile::{Checkpoint, on_next_checkpoint, on_next_staging};
 
 const SKILL_ENTRY: &str = ".agents/skills/tdd";
 
@@ -269,6 +269,7 @@ fn skillset_removal_rechecks_git_protection_of_its_ownership_state() {
         &mut plan,
         Authorization::AllGuarded,
         (target, scope.config(), &library),
+        || Ok(()),
     );
     assert!(result.outcomes().iter().any(|outcome| {
         outcome.action == Action::RemoveUnmanaged && outcome.outcome == Outcome::Blocked
@@ -321,11 +322,105 @@ fn removing_a_colliding_direct_selection_preserves_the_active_skillset_entry() {
     assert_eq!(fs::read_link(entry).unwrap(), destination);
 }
 
+#[test]
+fn sync_stops_removals_and_preserves_state_when_configuration_changes_mid_apply() {
+    let fixture = Fixture::new();
+    let prepared = fixture.prepare_user_save();
+    UserScopeWorkflow::commit_save(&fixture.paths, prepared, Authorization::SafeOnly).unwrap();
+    let home = fixture.paths.home().canonicalize().unwrap();
+    let state = home.join(SKILLSET_STATE_PATH);
+    let previous_state = fs::read(&state).unwrap();
+    let source = home.join(".skillator/library/new-skill");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(
+        source.join("SKILL.md"),
+        "---\nname: new-skill\ndescription: Testing\n---\n",
+    )
+    .unwrap();
+    SkillsetWorkflow::edit(
+        &fixture.paths,
+        CatalogEdit::Update {
+            selector: "development".to_owned(),
+            name: None,
+            add: vec!["local/library:new-skill".to_owned()],
+            remove: vec!["local/library:tdd".to_owned()],
+        },
+        SyncMode::Apply { force: false },
+    )
+    .unwrap();
+
+    let config = fixture.paths.user_config();
+    on_next_staging(home.join(".agents/skills/new-skill"), move || {
+        fs::write(config, b"changed scope configuration").unwrap();
+        false
+    });
+    let report = UserScopeWorkflow::sync(&fixture.paths, SyncMode::Apply { force: true }).unwrap();
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|item| item.code == "skillset_plan_stale")
+    );
+    assert!(home.join(SKILL_ENTRY).is_symlink());
+    assert_eq!(fs::read(state).unwrap(), previous_state);
+}
+
+#[test]
+fn worktree_sync_rolls_back_when_primary_configuration_changes_during_publication() {
+    let fixture = Fixture::new();
+    let session = fixture.repo_with_skillset();
+    let primary = session.target.root();
+    git(
+        primary,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    );
+    let worktree = primary.with_file_name("linked");
+    git(
+        primary,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    let primary_config = primary.join(LOCAL_TARGET_CONFIG);
+    on_next_checkpoint(Checkpoint::ConfigurationPublished, move |destination| {
+        assert!(destination.is_file());
+        fs::write(primary_config, b"newer primary configuration").unwrap();
+    });
+    let result =
+        WorktreeSyncWorkflow::run(&fixture.paths, &worktree, SyncMode::Apply { force: false });
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("configuration changed since preview")
+    );
+    assert!(!worktree.join(LOCAL_TARGET_CONFIG).exists());
+    assert!(!worktree.join(SKILL_ENTRY).exists());
+}
+
 fn stage_state(repository: &Path) {
+    git(repository, &["add", "-f", "--", SKILLSET_STATE_PATH]);
+}
+
+fn git(repository: &Path, args: &[&str]) {
     assert!(
         std::process::Command::new("git")
             .current_dir(repository)
-            .args(["add", "-f", "--", SKILLSET_STATE_PATH])
+            .args(args)
             .status()
             .unwrap()
             .success()

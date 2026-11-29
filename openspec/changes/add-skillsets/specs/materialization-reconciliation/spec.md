@@ -21,9 +21,18 @@ Save and sync SHALL plan from one validated view of scope configuration, Skillse
 - **WHEN** a local or delivered catalog becomes the authoritative source after preview, or previously unavailable reconciliation state becomes valid
 - **THEN** Skillator rejects the stale plan and requires a new preview
 
+#### Scenario: Scope configuration changes during reconciliation
+- **WHEN** the saved scope configuration changes during ordinary sync or the primary configuration changes while a linked worktree saves its projection
+- **THEN** Skillator stops remaining affected work and leaves the last verified reconciliation state in place
+- **AND** if a publication is still in progress, Skillator restores the prior configuration when safe
+
 #### Scenario: Retry after an interrupted removal
 - **WHEN** a Skillset membership change leaves a verified managed entry pending removal after a failed or interrupted reconciliation
 - **THEN** a later sync still reports the pending entry and applies the same ownership and content checks before removal
+
+#### Scenario: A former member's entry is already absent
+- **WHEN** a former member no longer has a contribution, its entry is absent, and no recovery action remains
+- **THEN** reconciliation drops the obsolete ownership record without a removal operation
 
 ### Requirement: Skillset removals require verified ownership
 Skillator SHALL only remove a former Skillset Materialization when its management and removal preconditions can be verified. Remaining contributions SHALL keep the Skill enabled. Unavailable definitions, untrusted reconciliation state, and missing proof of ownership SHALL never authorize inferred removals. Independent safe work SHALL proceed when possible.

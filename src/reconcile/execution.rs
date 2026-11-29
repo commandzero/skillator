@@ -483,6 +483,7 @@ pub(crate) fn execute_locked(
     prepared: &mut PreparedPlan,
     authorization: Authorization,
     (target, config, library): (&Target, &RepositoryConfig, &LibrarySnapshot),
+    mut verify_inputs: impl FnMut() -> Result<(), String>,
 ) -> ApplyResult {
     let mut outcomes = Vec::new();
     let items = std::mem::take(&mut prepared.plan.items);
@@ -499,6 +500,10 @@ pub(crate) fn execute_locked(
                 "This change needs confirmation; review the path before using --force".to_owned(),
             ));
             continue;
+        }
+        if let Err(message) = verify_inputs() {
+            outcomes.push(outcome(&item, Outcome::Blocked, message));
+            break;
         }
         let git_matches = git_protected_paths(&item)
             .into_iter()

@@ -246,14 +246,18 @@ impl UserScopeWorkflow {
         let result = if let Some(scope) = &prepared.skillsets {
             let bytes = RepositoryConfigCodec::render(&prepared.staged).map_err(fatal)?;
             let path = prepared.target.root().join(LOCAL_TARGET_CONFIG);
-            let configuration = ConfigurationEdit {
+            let edit = ConfigurationEdit {
                 path: &path,
                 bytes: bytes.as_bytes(),
                 expected: &prepared.expected,
             };
+            let configuration = ScopeConfiguration {
+                publication: Some(edit),
+                source: None,
+            };
             scope.run(
                 (&mut prepared.prepared, authorization),
-                (&prepared.target, &prepared.library, Some(configuration)),
+                (&prepared.target, &prepared.library, configuration),
                 &mut diagnostics,
             )?
         } else {

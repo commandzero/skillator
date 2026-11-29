@@ -5,13 +5,16 @@ use crate::config::SKILLSET_STATE_PATH;
 use crate::domain::{Enablement, SkillsetId};
 use crate::materialization::EntryFingerprint;
 use crate::reconcile::{
-    ConfigurationEdit, DeferredSkills, ReconcileOptions, SkillsetRemoval, execute_locked,
+    DeferredSkills, ReconcileOptions, SkillsetRemoval, execute_locked,
     prepare_transition_with_options,
 };
 use crate::skillsets::{
     Catalog, CatalogSession, EffectiveScope, ManagedEntry, ScopeState, StateSession, resolve_scope,
 };
 use std::collections::BTreeSet;
+
+mod configuration;
+pub(super) use configuration::ScopeConfiguration;
 
 pub(crate) fn inspect_effective_scope(
     paths: &AppPaths,
@@ -178,17 +181,17 @@ impl SkillsetScopePlan {
     pub(super) fn run(
         &self,
         (prepared, authorization): (&mut PreparedPlan, Authorization),
-        (target, library, configuration): (
-            &Target,
-            &LibrarySnapshot,
-            Option<ConfigurationEdit<'_>>,
-        ),
+        (target, library, configuration): (&Target, &LibrarySnapshot, ScopeConfiguration<'_>),
         diagnostics: &mut Vec<ReportDiagnostic>,
     ) -> Result<ApplyResult, WorkflowError> {
-        self.revalidate(target).map_err(save_error)?;
-        if let Some(edit) = configuration {
+        let verify_inputs = || {
+            self.revalidate(target)?;
+            configuration.verify_source()
+        };
+        verify_inputs().map_err(save_error)?;
+        if let Some(edit) = &configuration.publication {
             let cleanup = edit
-                .publish_checked(target, || self.revalidate(target))
+                .publish_checked(target, verify_inputs)
                 .map_err(save_error)?;
             super::cli_save::append_transaction_diagnostics(
                 diagnostics,
@@ -196,12 +199,24 @@ impl SkillsetScopePlan {
                 cleanup.retained,
             );
         }
+        let verify_apply = || {
+            verify_inputs()?;
+            configuration.verify_published()
+        };
+        let mut stale = Ok(());
         let result = execute_locked(
             prepared,
             authorization,
             (target, &self.effective.config, library),
+            || {
+                stale = verify_apply().map_err(|error| error.to_string());
+                stale.clone()
+            },
         );
-        self.persist(target, &result, diagnostics);
+        match stale.and_then(|()| verify_apply().map_err(|error| error.to_string())) {
+            Ok(()) => self.persist(target, &result, diagnostics),
+            Err(error) => diagnostics.push(problem("skillset_plan_stale", error)),
+        }
         Ok(result)
     }
 
@@ -232,13 +247,14 @@ impl SkillsetScopePlan {
         {
             return false;
         }
-        entries.iter().any(|entry| {
-            !self
-                .config()
-                .enablements()
-                .iter()
-                .any(|skill| skill.directory() == &entry.directory && skill.skill() == &entry.skill)
-        })
+        entries.iter().any(|entry| !self.member_is_enabled(entry))
+    }
+
+    fn member_is_enabled(&self, record: &ManagedEntry) -> bool {
+        self.config()
+            .enablements()
+            .iter()
+            .any(|entry| entry.directory() == &record.directory && entry.skill() == &record.skill)
     }
 
     fn verified_entries(
@@ -247,18 +263,10 @@ impl SkillsetScopePlan {
         result: &ApplyResult,
         previous: &[ManagedEntry],
     ) -> Vec<ManagedEntry> {
-        let removed = applied_paths(result, |action| action == Action::RemoveUnmanaged);
         let applied = applied_paths(result, |action| {
             matches!(action, Action::Link | Action::Copy | Action::Replace)
         });
-        // Retain the ownership record while an interrupted removal has no confirmed outcome.
-        let mut entries: BTreeMap<_, _> = previous
-            .iter()
-            .filter_map(|entry| {
-                let path = entry.path(target);
-                (!removed.contains(path.as_path())).then(|| (path, entry.clone()))
-            })
-            .collect();
+        let mut entries = self.retained_entries(target, result, previous);
         for observation in result.final_observed().enablements() {
             let Some(path) = observation.path() else {
                 continue;
@@ -275,6 +283,30 @@ impl SkillsetScopePlan {
             }
         }
         entries.into_values().collect()
+    }
+
+    fn retained_entries(
+        &self,
+        target: &Target,
+        result: &ApplyResult,
+        previous: &[ManagedEntry],
+    ) -> BTreeMap<PathBuf, ManagedEntry> {
+        let removed = applied_paths(result, |action| action == Action::RemoveUnmanaged);
+        let retain_unconfirmed = result.outcomes().iter().any(|outcome| {
+            outcome.action == Action::Recover || outcome.outcome == Outcome::RecoveryRequired
+        });
+        // An interrupted removal can leave an owned backup while the final path is missing.
+        previous
+            .iter()
+            .filter_map(|entry| {
+                let path = entry.path(target);
+                let confirmed_absent = !retain_unconfirmed
+                    && !self.member_is_enabled(entry)
+                    && entry.path_is_missing(target);
+                (!removed.contains(path.as_path()) && !confirmed_absent)
+                    .then(|| (path, entry.clone()))
+            })
+            .collect()
     }
 
     fn can_record(
@@ -307,6 +339,7 @@ impl SkillsetScopePlan {
                     | "skillset_catalog_unavailable"
                     | "skillset_state_unavailable"
                     | "skillset_state_not_saved"
+                    | "skillset_plan_stale"
                     | "skillset_pending_removal"
                     | "recovery_required"
             )
