@@ -6,6 +6,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+mod directory;
+pub(crate) use directory::{EntryIdentity, PhysicalDirectory};
+
 pub(crate) fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
     rename_with_mode(source, destination, RenameMode::NoReplace)
 }

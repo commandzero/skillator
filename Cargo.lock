@@ -1155,6 +1155,7 @@ dependencies = [
  "libc",
  "predicates",
  "ratatui",
+ "rustix",
  "serde",
  "serde-saphyr",
  "serde_json",

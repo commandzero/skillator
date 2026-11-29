@@ -1,0 +1,126 @@
+//! Report and register transactional CLI enablement saves.
+use super::*;
+use crate::reconcile::{CliTransaction, ConfigurationEdit, TransactionResult};
+
+pub(super) struct CliSave<'a> {
+    pub(super) transaction: CliTransaction<'a>,
+    pub(super) diagnostics: Vec<ReportDiagnostic>,
+    pub(super) configuration_action: Option<&'static str>,
+}
+
+impl<'a> CliSave<'a> {
+    pub(super) fn transaction(
+        prepared: &'a PreparedPlan,
+        scope: (&'a Target, &'a RepositoryConfig, &'a LibrarySnapshot),
+        configuration: ConfigurationEdit<'a>,
+        force: bool,
+    ) -> CliTransaction<'a> {
+        let (target, desired, library) = scope;
+        let authorization = if force {
+            Authorization::AllGuarded
+        } else {
+            Authorization::SafeOnly
+        };
+        CliTransaction {
+            prepared,
+            target,
+            desired,
+            library,
+            configuration,
+            authorization,
+        }
+    }
+
+    pub(super) fn commit(mut self) -> Result<CommandReport, WorkflowError> {
+        let result = self.transaction.run().map_err(save_error)?;
+        let root = self.transaction.target.root();
+        let force = self.transaction.authorization == Authorization::AllGuarded;
+        let mut report = if result.committed {
+            report_apply(root, &result.apply, force, &mut self.diagnostics)
+        } else {
+            report_aborted(root, &result.apply, &mut self.diagnostics)
+        };
+        self.add_configuration_change(&mut report, &result);
+        add_recovery_diagnostics(&mut report, result.recovery);
+        report
+            .diagnostics
+            .extend(result.retained.into_iter().map(|path| ReportDiagnostic {
+                code: "transaction_files_retained".to_owned(),
+                severity: "info".to_owned(),
+                message: format!("Previous transaction files retained at {}", path.display()),
+                data: None,
+            }));
+        Ok(report)
+    }
+
+    fn add_configuration_change(&self, report: &mut CommandReport, result: &TransactionResult) {
+        let edit = &self.transaction.configuration;
+        if let Some(message) = &result.configuration_error {
+            report.diagnostics.push(ReportDiagnostic {
+                code: "configuration_save_failed".to_owned(),
+                severity: "error".to_owned(),
+                message: format!("Could not save {}: {message}", edit.path.display()),
+                data: Some(BTreeMap::from([(
+                    "path".to_owned(),
+                    display_path(self.transaction.target.root(), edit.path),
+                )])),
+            });
+        }
+        if let Some(action) = self
+            .configuration_action
+            .filter(|_| result.committed && edit.changed())
+        {
+            report.changes.push(ReportChange {
+                path: LOCAL_TARGET_CONFIG.to_owned(),
+                action: action.to_owned(),
+                safety: "safe".to_owned(),
+                outcome: ReportOutcome::Applied,
+            });
+        }
+    }
+}
+
+impl TargetStatePlanner {
+    pub(super) fn commit_cli(
+        mut self,
+        paths: &AppPaths,
+        force: bool,
+    ) -> Result<CommandReport, WorkflowError> {
+        let path = self.target.root().join(LOCAL_TARGET_CONFIG);
+        self.validate_configuration_at_commit(&path, false)?;
+        let report = CliSave {
+            transaction: CliSave::transaction(
+                &self.prepared,
+                (&self.target, &self.desired, &self.library),
+                ConfigurationEdit {
+                    path: &path,
+                    bytes: &self.configuration_bytes,
+                    expected: &self.configuration_expected,
+                },
+                force,
+            ),
+            diagnostics: std::mem::take(&mut self.diagnostics),
+            configuration_action: Some("write_target_configuration"),
+        }
+        .commit()?;
+        if report.exit_status == 0 {
+            register_target(paths, &self.target)?;
+        }
+        Ok(report)
+    }
+}
+
+fn add_recovery_diagnostics(report: &mut CommandReport, recovery: Vec<String>) {
+    if !recovery.is_empty() {
+        report.status = ReportStatus::NotConverged;
+        report.exit_status = 1;
+    }
+    report
+        .diagnostics
+        .extend(recovery.into_iter().map(|message| ReportDiagnostic {
+            code: "recovery_required".to_owned(),
+            severity: "error".to_owned(),
+            message,
+            data: None,
+        }));
+}

@@ -18,6 +18,10 @@ mod user_scope;
 pub use user_scope::{PreparedUserScopeSave, UserScopeSession, UserScopeWorkflow};
 mod reports;
 use reports::*;
+mod cli_save;
+
+#[cfg(test)]
+mod cli_transaction_tests;
 
 use crate::acquisition::{AcquisitionError, LibraryAcquisition, PreparedAcquisitions};
 use crate::config::{
@@ -875,15 +879,7 @@ impl TargetWorkflow {
                 let mut report = if prepared.rejects_apply(force) {
                     prepared.rejected_apply_report()
                 } else {
-                    Self::commit_save_registered(
-                        paths,
-                        prepared,
-                        if force {
-                            Authorization::AllGuarded
-                        } else {
-                            Authorization::SafeOnly
-                        },
-                    )?
+                    prepared.planner.commit_cli(paths, force)?
                 };
                 report.mode = "apply".to_owned();
                 annotate_selector(&mut report, selector);
