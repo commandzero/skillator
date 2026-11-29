@@ -5,7 +5,7 @@ Skillator manages which agent skills from a Library are active in the User Scope
 ## Language
 
 **Library**:
-A user's live inventory of Sources and available Skills discovered beneath configured Library Locations. Presence in the Library does not make a Skill active.
+A user's live inventory of Sources and available Skills discovered beneath configured Library Locations, together with saved Skillsets. Presence in the Library does not make a Skill active.
 _Avoid_: Registry, static inventory
 
 **Library Location**:
@@ -29,12 +29,15 @@ A directory supplied by a Source that contains a `SKILL.md` file.
 _Avoid_: Package, plugin
 
 **Unavailable Skill**:
-A Skill named by an existing Target Enablement that is absent from the current Library Snapshot. Its Enablement remains declarative but cannot be materialized or synchronized.
+A Skill referenced by an Enablement or Skillset that is absent from the current Library Snapshot. Its references remain in effect while its Materialization cannot be reconciled.
 _Avoid_: Invalid Skill
 
 **Skill Key**:
 The stable identity of a Skill, formed from its Source Key and slash-normalized directory path relative to the Source. A Skill's frontmatter name and directory basename are display metadata, not identity.
 _Avoid_: Skill name, absolute path
+
+**Skillset**:
+A named group of Library Skills that can be enabled together in one or more Skill Directories. Follower Libraries receive their Skillset definitions from the Library leader.
 
 **Invalid Skill**:
 A discovered Skill whose `SKILL.md` does not provide valid required metadata. It remains visible with diagnostics but cannot receive new Enablements.
@@ -76,8 +79,14 @@ Informational metadata derived from a normalized Skill Directory path, describin
 _Avoid_: Agent ownership, agent isolation
 
 **Enablement**:
-The desired relationship that makes a Skill active in one specific Skill Directory, which may expose it to several compatible agents. Its desired state may differ from the Materialization currently observed on disk.
+The desired relationship that makes a Skill active in one specific Skill Directory through individual selection, one or more enabled Skillsets, or both. Its desired state may differ from the Materialization currently observed on disk.
 _Avoid_: Installation, link
+
+**Enabled Skillset**:
+A host-local selection of a Skillset for a Skill Directory in the User Scope or a Target Repository. Its membership follows the Library definition when the directory is saved or synchronized.
+
+**Unavailable Skillset**:
+An Enabled Skillset whose definition cannot be resolved through the current Library. Its selection and existing managed entries are preserved until its definition returns or it is explicitly disabled.
 
 **Unresolved Enablement**:
 A valid Enablement whose Source or Skill cannot be resolved through the current machine's Library configuration. Its desired state remains intact even though Skillator cannot currently materialize it.
