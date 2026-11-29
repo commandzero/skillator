@@ -1,4 +1,4 @@
-//! Dispose of a payload only after isolating and verifying the entry moved.
+//! Archive transaction directories without unlinking their contents or names.
 use super::*;
 use crate::fs_safety::PhysicalDirectory;
 
@@ -8,21 +8,24 @@ pub(super) struct Holding {
 }
 
 impl Holding {
-    pub(super) fn cleanup(&self, target: &Target) -> Result<(), ApplyFailure> {
-        ensure_contained_physical_parent(&self.artifact.container, target.root())?;
-        let contents = self
-            .artifact
-            .identity
-            .contents(&self.artifact.container)
-            .map_err(failed)?;
-        if let Some(path) = contents {
-            let stamp = self.verified_payload(&path)?;
-            let origin = self.artifact.open().map_err(failed)?;
-            #[cfg(test)]
-            test_faults::reach_checkpoint(Checkpoint::ArtifactPayloadVerified, &path);
-            dispose_payload(&origin, &path, stamp)?;
-        }
-        self.artifact.cleanup_empty()
+    pub(super) fn cleanup(&self, target: &Target) -> Result<PathBuf, ApplyFailure> {
+        let container = &self.artifact.container;
+        let identity = self.artifact.identity;
+        let Some(payload) = identity.contents(container).map_err(failed)? else {
+            return archive_empty(target, container, identity);
+        };
+        let stamp = self.verified_payload(&payload)?;
+        #[cfg(test)]
+        test_faults::reach_checkpoint(Checkpoint::ArtifactPayloadVerified, &payload);
+        let name = payload.file_name().expect("payload has a basename");
+        archive_directory(target, container, identity, |directory| {
+            let path = directory.join(name);
+            let contains_payload = identity
+                .contents(directory)
+                .is_ok_and(|entry| entry.as_ref() == Some(&path));
+            contains_payload && stamp.matches(&path)
+        })
+        .map(|retained| retained.join(name))
     }
 
     fn verified_payload(&self, path: &Path) -> Result<&Stamp, ApplyFailure> {
@@ -36,69 +39,62 @@ impl Holding {
     }
 }
 
-fn dispose_payload(
-    origin: &PhysicalDirectory,
+pub(super) fn archive_empty(
+    target: &Target,
     path: &Path,
-    expected: &Stamp,
-) -> Result<(), ApplyFailure> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| failed("payload has no parent"))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| failed("payload has no basename"))?;
-    if !origin.is_at(parent) {
-        return Err(recovery_at(
-            path,
-            "payload container changed during cleanup".to_owned(),
-        ));
-    }
-    let quarantine = BackupArtifact::stage_in(origin, parent, path)?;
-    let isolated = quarantine
-        .open()
-        .map_err(|error| recovery_at(&quarantine.container, error.to_string()))?;
-    if let Err(error) = origin.move_child(name, &isolated, name) {
-        quarantine.cleanup_empty()?;
-        return Err(failed(error));
-    }
-    verify_and_remove(origin, (&isolated, &quarantine), path, expected)
+    identity: ContainerIdentity,
+) -> Result<PathBuf, ApplyFailure> {
+    archive_directory(target, path, identity, |directory| {
+        identity
+            .contents(directory)
+            .is_ok_and(|entry| entry.is_none())
+    })
 }
 
-fn verify_and_remove(
-    origin: &PhysicalDirectory,
-    (isolated, quarantine): (&PhysicalDirectory, &BackupArtifact),
+fn archive_directory(
+    target: &Target,
     path: &Path,
-    expected: &Stamp,
-) -> Result<(), ApplyFailure> {
-    let name = path.file_name().expect("isolated payload has a basename");
-    if !isolated.is_at(&quarantine.container) || !expected.matches(&quarantine.payload) {
-        return restore_unverified(origin, isolated, quarantine, path);
+    identity: ContainerIdentity,
+    verify: impl Fn(&Path) -> bool,
+) -> Result<PathBuf, ApplyFailure> {
+    ensure_contained_physical_parent(path, target.root())?;
+    let (parent, name) = physical_parent(path).map_err(failed)?;
+    let origin = parent.child(name).map_err(failed)?;
+    let root = target.lock_path();
+    let archive = PhysicalDirectory::open(root).map_err(failed)?;
+    let current = ContainerIdentity::from(origin.identity().map_err(failed)?);
+    if current != identity || !verify(path) {
+        return Err(ApplyFailure::Changed);
     }
-    isolated
-        .remove_verified(name, expected.identity)
-        .map_err(|error| recovery_at(&quarantine.payload, error.to_string()))?;
-    quarantine.cleanup_empty()
+    if !origin.is_at(path) || !archive.is_at(root) {
+        return Err(ApplyFailure::Changed);
+    }
+    // Neither platform provides an unlink that checks the expected inode.
+    // Moving the directory preserves even entries replaced during cleanup.
+    let retained = move_to_archive(&parent, name, &archive, root)?;
+    if verify(&retained) && origin.is_at(&retained) {
+        Ok(retained)
+    } else {
+        Err(recovery_at(
+            &retained,
+            "transaction files changed while being moved and have been preserved".to_owned(),
+        ))
+    }
 }
 
-fn restore_unverified(
-    origin: &PhysicalDirectory,
-    isolated: &PhysicalDirectory,
-    quarantine: &BackupArtifact,
-    path: &Path,
-) -> Result<(), ApplyFailure> {
-    let name = path.file_name().expect("isolated payload has a basename");
-    if isolated.move_child(name, origin, name).is_ok() {
-        quarantine.cleanup_empty()?;
-        return Err(recovery_at(
-            path,
-            "payload changed during cleanup and was preserved".to_owned(),
-        ));
+fn move_to_archive(
+    parent: &PhysicalDirectory,
+    name: &std::ffi::OsStr,
+    archive: &PhysicalDirectory,
+    root: &Path,
+) -> Result<PathBuf, ApplyFailure> {
+    loop {
+        let retained = unique_artifact(root, "retained");
+        let destination = retained.file_name().expect("archive has a basename");
+        match parent.move_child(name, archive, destination) {
+            Ok(()) => return Ok(retained),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(failed(error)),
+        }
     }
-    Err(recovery_at(
-        &quarantine.payload,
-        format!(
-            "payload changed during cleanup and could not be returned to {}",
-            path.display()
-        ),
-    ))
 }

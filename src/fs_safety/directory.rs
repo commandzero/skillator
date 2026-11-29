@@ -1,8 +1,7 @@
 //! Descriptor-relative operations on physical directories.
-use rustix::fs::{self, AtFlags, Dir, Mode, OFlags, RenameFlags, Stat};
+use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags, Stat};
 use std::ffi::OsStr;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
@@ -65,16 +64,29 @@ impl PhysicalDirectory {
         Ok(())
     }
 
-    pub(crate) fn remove_verified(&self, name: &OsStr, expected: EntryIdentity) -> io::Result<()> {
-        self.require_child(name, expected)?;
-        if expected.is_directory() {
-            self.clear_directory(name, expected)?;
-            self.require_child(name, expected)?;
-            fs::unlinkat(&self.0, name, AtFlags::REMOVEDIR)?;
-        } else {
-            fs::unlinkat(&self.0, name, AtFlags::empty())?;
-        }
+    pub(crate) fn exchange_child(
+        &self,
+        name: &OsStr,
+        other: &Self,
+        other_name: &OsStr,
+    ) -> io::Result<()> {
+        fs::renameat_with(&self.0, name, &other.0, other_name, RenameFlags::EXCHANGE)?;
         Ok(())
+    }
+
+    pub(crate) fn create_file(&self, name: &OsStr, mode: Mode) -> io::Result<std::fs::File> {
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Ok(fs::openat(&self.0, name, flags, mode)?.into())
+    }
+
+    pub(crate) fn link(&self, target: &Path, name: &OsStr) -> io::Result<()> {
+        fs::symlinkat(target, &self.0, name)?;
+        Ok(())
+    }
+
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        self.0.sync_all()
     }
 
     pub(crate) fn remove_empty(&self, name: &OsStr, expected: EntryIdentity) -> io::Result<()> {
@@ -90,24 +102,9 @@ impl PhysicalDirectory {
         Ok(())
     }
 
-    fn entry_identity(&self, name: &OsStr) -> io::Result<EntryIdentity> {
+    pub(crate) fn entry_identity(&self, name: &OsStr) -> io::Result<EntryIdentity> {
         let stat = fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
         Ok(EntryIdentity::from_stat(stat))
-    }
-
-    fn clear_directory(&self, name: &OsStr, expected: EntryIdentity) -> io::Result<()> {
-        let child = self.child(name)?;
-        if child.identity()? != expected {
-            return Err(io::Error::other("directory changed before cleanup"));
-        }
-        for entry in Dir::read_from(&child.0)? {
-            let entry = entry?;
-            let name = OsStr::from_bytes(entry.file_name().to_bytes());
-            if name != "." && name != ".." {
-                child.remove_verified(name, child.entry_identity(name)?)?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -146,9 +143,5 @@ impl EntryIdentity {
             mode: stat.st_mode as u32,
             directory: fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::Directory,
         }
-    }
-
-    fn is_directory(self) -> bool {
-        self.directory
     }
 }

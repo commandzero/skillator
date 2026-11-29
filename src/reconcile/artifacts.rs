@@ -92,14 +92,6 @@ impl BackupArtifact {
         Self::create_container(parent, destination, "stage")
     }
 
-    pub(super) fn stage_in(
-        directory: &PhysicalDirectory,
-        parent: &Path,
-        destination: &Path,
-    ) -> Result<Self, ApplyFailure> {
-        Self::create_in(directory, parent, destination, "stage")
-    }
-
     fn create_container(
         parent: &Path,
         destination: &Path,

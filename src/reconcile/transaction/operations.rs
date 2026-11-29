@@ -1,6 +1,7 @@
 //! CLI plan preconditions and reversible execution.
+use super::journal::Stage;
 use super::*;
-use crate::reconcile::execution::{MaterializationStage, stage_bytes};
+use crate::reconcile::execution::MaterializationStage;
 
 impl PlanItem {
     pub(super) fn verify_cli_source(&self) -> Result<(), ApplyFailure> {
@@ -50,14 +51,22 @@ impl PlanItem {
         match &self.operation {
             Operation::CreateDirectory => journal.ensure_directories(path),
             Operation::WriteFile { bytes, expected } => {
-                journal.publish(path, expected, |stage| stage_bytes(stage, bytes))
+                journal.publish(path, expected, Stage::Bytes(bytes))
             }
             Operation::Materialize { expected, .. } => {
                 let materialization = self.materialization().expect("materialization operation");
                 let source = materialization.validate_source()?;
-                journal.publish(path, expected, |stage| {
-                    materialization.stage_validated(&source, stage)
-                })
+                let stage = match materialization.kind {
+                    MaterializationKind::Linked => Stage::Link(&source),
+                    MaterializationKind::Copied => {
+                        let EntryFingerprint::Directory(tree) = materialization.source_expected
+                        else {
+                            return Err(ApplyFailure::Changed);
+                        };
+                        Stage::Copy(tree)
+                    }
+                };
+                journal.publish(path, expected, stage)
             }
             Operation::Remove { expected } | Operation::DiscardArtifact { expected } => {
                 journal.displace(path, expected)

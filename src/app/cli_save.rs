@@ -42,6 +42,14 @@ impl<'a> CliSave<'a> {
         };
         self.add_configuration_change(&mut report, &result);
         add_recovery_diagnostics(&mut report, result.recovery);
+        report
+            .diagnostics
+            .extend(result.retained.into_iter().map(|path| ReportDiagnostic {
+                code: "transaction_files_retained".to_owned(),
+                severity: "info".to_owned(),
+                message: format!("Previous transaction files retained at {}", path.display()),
+                data: None,
+            }));
         Ok(report)
     }
 

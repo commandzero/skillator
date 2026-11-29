@@ -1,7 +1,7 @@
 //! Apply CLI enablement edits with one undo journal and a final configuration write.
 use super::*;
 use crate::config::{Fingerprint, SaveError};
-use execution::stage_bytes;
+use crate::fs_safety::PhysicalDirectory;
 
 mod journal;
 mod operations;
@@ -62,8 +62,8 @@ impl ConfigurationEdit<'_> {
             .path
             .parent()
             .ok_or_else(|| failed("configuration has no parent"))?;
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
+        PhysicalDirectory::open(parent)
+            .and_then(|directory| directory.sync())
             .map_err(failed)
     }
 }
@@ -77,6 +77,7 @@ pub(crate) struct TransactionResult {
     pub(crate) committed: bool,
     pub(crate) configuration_error: Option<String>,
     pub(crate) recovery: Vec<String>,
+    pub(crate) retained: Vec<PathBuf>,
 }
 
 pub(crate) struct CliTransaction<'a> {
@@ -203,14 +204,17 @@ impl<'a> Batch<'a> {
                 || outcomes
                     .iter()
                     .any(|item| item.outcome == Outcome::RecoveryRequired);
-        let recovery = if committed {
+        let cleanup = if committed {
             journal.finish()
         } else {
             journal.rollback(pending_recovery)
         };
         let mut outcomes = outcomes;
         if !committed {
-            mark_reversed_outcomes(&mut outcomes, !pending_recovery && recovery.is_empty());
+            mark_reversed_outcomes(
+                &mut outcomes,
+                !pending_recovery && cleanup.recovery.is_empty(),
+            );
         }
         TransactionResult {
             apply: ApplyResult {
@@ -219,7 +223,8 @@ impl<'a> Batch<'a> {
             },
             committed,
             configuration_error: configuration_error.map(describe_failure),
-            recovery,
+            recovery: cleanup.recovery,
+            retained: cleanup.retained,
         }
     }
 }

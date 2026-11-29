@@ -53,7 +53,11 @@ impl Fixture {
     }
 
     fn link(&self, scope: Scope) -> CommandReport {
-        let materialization = Some(MaterializationKind::Linked);
+        self.materialize(scope, MaterializationKind::Linked)
+    }
+
+    fn materialize(&self, scope: Scope, kind: MaterializationKind) -> CommandReport {
+        let materialization = Some(kind);
         match scope {
             Scope::Target => TargetWorkflow::mutate_enablement(
                 &self.paths,
@@ -105,6 +109,92 @@ fn assert_recovery_at(report: &CommandReport, path: &Path) {
                 && diagnostic.message.contains(path.to_str().unwrap())
         }),
         "{report:#?}"
+    );
+}
+
+#[test]
+fn target_cli_keeps_displaced_content_outside_the_managed_skills() {
+    let fixture = Fixture::new();
+    let (destination, config) = fixture.guarded_target();
+
+    let report = fixture.link(Scope::Target);
+
+    assert_eq!(report.exit_status, 0, "{report:#?}");
+    assert_eq!(fs::read_link(&destination).unwrap(), fixture.source);
+    assert_eq!(
+        fs::read_dir(destination.parent().unwrap()).unwrap().count(),
+        1
+    );
+    let retained = fixture.target.join(".git");
+    assert_retained(
+        &report,
+        &retained,
+        destination.file_name().unwrap(),
+        b"keep my file",
+    );
+    assert_retained(&report, &retained, config.file_name().unwrap(), ORIGINAL);
+    let repeated = fixture.link(Scope::Target);
+    assert_eq!(repeated.exit_status, 0, "{repeated:#?}");
+    assert!(
+        repeated
+            .diagnostics
+            .iter()
+            .all(|item| item.code != "transaction_files_retained")
+    );
+}
+
+fn assert_retained(report: &CommandReport, root: &Path, name: &std::ffi::OsStr, bytes: &[u8]) {
+    let path = fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".skillator-retained-")
+        })
+        .map(|path| path.join(name))
+        .find(|path| fs::read(path).is_ok_and(|current| current == bytes))
+        .expect("the old content was archived");
+    assert!(
+        report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "transaction_files_retained"
+                && diagnostic.message.contains(path.to_str().unwrap())
+        }),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn user_cli_copy_stages_nested_files_and_links() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let fixture = Fixture::new();
+    let file = Path::new("scripts/helpers/run");
+    fs::create_dir_all(fixture.source.join(file.parent().unwrap())).unwrap();
+    fs::write(fixture.source.join(file), "run").unwrap();
+    fs::set_permissions(fixture.source.join(file), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(fixture.source.join("scripts.env"), "ready").unwrap();
+    symlink(file, fixture.source.join("run")).unwrap();
+
+    let report = fixture.materialize(Scope::User, MaterializationKind::Copied);
+
+    assert_eq!(report.exit_status, 0, "{report:#?}");
+    let destination = fixture.paths.home().join(DESTINATION);
+    assert_eq!(fs::read_link(destination.join("run")).unwrap(), file);
+    assert_eq!(fs::read_to_string(destination.join("run")).unwrap(), "run");
+    assert_eq!(
+        fs::read_to_string(destination.join("scripts.env")).unwrap(),
+        "ready"
+    );
+    assert_eq!(
+        fs::metadata(destination.join(file))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
     );
 }
 

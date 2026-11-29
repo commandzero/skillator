@@ -1,10 +1,14 @@
 //! Filesystem undo records for a CLI enablement transaction.
 use super::*;
-use crate::fs_safety::EntryIdentity;
+use crate::fs_safety::{EntryIdentity, PhysicalDirectory};
 use crate::reconcile::artifacts::{identify_new_directory, physical_parent};
 
 mod cleanup;
-use cleanup::Holding;
+use cleanup::{Holding, archive_empty};
+mod staging;
+pub(super) use staging::Stage;
+mod paths;
+use paths::{checked_exchange, checked_move, validate_move_path};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Stamp {
@@ -59,6 +63,12 @@ pub(super) struct Journal<'a> {
     recovered: Vec<BackupArtifact>,
 }
 
+#[derive(Default)]
+pub(super) struct Cleanup {
+    pub(super) recovery: Vec<String>,
+    pub(super) retained: Vec<PathBuf>,
+}
+
 impl<'a> Journal<'a> {
     pub(super) fn new(target: &'a Target) -> Self {
         Self {
@@ -103,7 +113,7 @@ impl<'a> Journal<'a> {
         &mut self,
         path: &Path,
         expected: &EntryFingerprint,
-        stage: impl FnOnce(&Path) -> Result<(), ApplyFailure>,
+        stage: Stage<'_>,
     ) -> Result<(), ApplyFailure> {
         let (candidate_path, candidate) = self.stage(path, stage)?;
         self.displace(path, expected)?;
@@ -121,9 +131,9 @@ impl<'a> Journal<'a> {
         bytes: &[u8],
     ) -> Result<(), ApplyFailure> {
         if *expected == EntryFingerprint::Missing {
-            return self.publish(path, expected, |stage| stage_bytes(stage, bytes));
+            return self.publish(path, expected, Stage::Bytes(bytes));
         }
-        let (stage, installed) = self.stage(path, |stage| stage_bytes(stage, bytes))?;
+        let (stage, installed) = self.stage(path, Stage::Bytes(bytes))?;
         let prior = Stamp::read(path)?;
         if &prior.fingerprint != expected {
             return Err(ApplyFailure::Changed);
@@ -143,11 +153,7 @@ impl<'a> Journal<'a> {
         Ok(())
     }
 
-    fn stage(
-        &mut self,
-        path: &Path,
-        write: impl FnOnce(&Path) -> Result<(), ApplyFailure>,
-    ) -> Result<(PathBuf, Stamp), ApplyFailure> {
+    fn stage(&mut self, path: &Path, stage: Stage<'_>) -> Result<(PathBuf, Stamp), ApplyFailure> {
         if NoFaults.fail_staging(path) {
             return Err(failed("injected staging failure"));
         }
@@ -160,9 +166,18 @@ impl<'a> Journal<'a> {
             artifact: holder.clone(),
             expected: Vec::new(),
         });
-        holder.open().map_err(failed)?;
-        write(&holder.payload)?;
+        let directory = holder.open().map_err(failed)?;
+        let name = holder.payload.file_name().expect("stage has a basename");
+        stage.write(&directory, name).map_err(failed)?;
         let candidate = Stamp::read(&holder.payload)?;
+        let candidate_is_bound = directory.is_at(&holder.container)
+            && directory.entry_identity(name).ok() == Some(candidate.identity);
+        if !candidate_is_bound || !stage.matches(&candidate.fingerprint) {
+            return Err(recovery_at(
+                &holder.container,
+                "staged content changed".to_owned(),
+            ));
+        }
         self.holdings
             .last_mut()
             .expect("stage is registered")
@@ -235,32 +250,38 @@ impl<'a> Journal<'a> {
         Ok(())
     }
 
-    pub(super) fn rollback(self, preserve_holdings: bool) -> Vec<String> {
+    pub(super) fn rollback(self, preserve_holdings: bool) -> Cleanup {
         let (directories, moves): (Vec<_>, Vec<_>) = self
             .undo
             .into_iter()
             .rev()
             .partition(|undo| matches!(undo, Undo::Directory { .. }));
-        let mut errors = reverse_changes(self.target, moves);
-        if errors.is_empty() && !preserve_holdings {
-            errors.extend(clean_holdings(self.target, &self.holdings));
+        let recovery = reverse_changes(self.target, moves);
+        let mut cleanup = if recovery.is_empty() && !preserve_holdings {
+            clean_holdings(self.target, &self.holdings)
         } else {
-            errors.extend(retained_holdings(&self.holdings));
-        }
-        errors.extend(reverse_changes(self.target, directories));
-        errors
-    }
-
-    pub(super) fn finish(self) -> Vec<String> {
-        let mut errors: Vec<_> = clean_holdings(self.target, &self.holdings).collect();
-        for container in self.recovered {
-            let result = ensure_contained_physical_parent(&container.container, self.target.root())
-                .and_then(|()| container.cleanup_empty());
-            if let Err(error) = result {
-                errors.push(describe_failure(error));
+            let mut recovery = recovery;
+            recovery.extend(retained_holdings(&self.holdings));
+            Cleanup {
+                recovery,
+                retained: Vec::new(),
+            }
+        };
+        for change in directories {
+            if let Undo::Directory { path, identity } = change {
+                cleanup.record(&path, archive_empty(self.target, &path, identity));
             }
         }
-        errors
+        cleanup
+    }
+
+    pub(super) fn finish(self) -> Cleanup {
+        let mut cleanup = clean_holdings(self.target, &self.holdings);
+        for container in self.recovered {
+            let path = &container.container;
+            cleanup.record(path, archive_empty(self.target, path, container.identity));
+        }
+        cleanup
     }
 }
 
@@ -299,7 +320,9 @@ impl Undo {
                     )
                 })
             }
-            Self::Directory { path, identity } => restore_absent_directory(target, &path, identity),
+            Self::Directory { .. } => {
+                unreachable!("new folders are archived after reversing moves")
+            }
             Self::Configuration {
                 stage,
                 path,
@@ -317,56 +340,25 @@ impl Undo {
     }
 }
 
-fn restore_absent_directory(
-    target: &Target,
-    path: &Path,
-    identity: ContainerIdentity,
-) -> Result<(), String> {
-    ensure_contained_physical_parent(path, target.root())
-        .and_then(|()| identity.remove_empty(path).map_err(failed))
-        .map_err(|error| {
-            format!(
-                "Cannot remove new folder {}: {}",
+fn clean_holdings(target: &Target, holdings: &[Holding]) -> Cleanup {
+    let mut cleanup = Cleanup::default();
+    for holding in holdings.iter().rev() {
+        cleanup.record(&holding.artifact.container, holding.cleanup(target));
+    }
+    cleanup
+}
+
+impl Cleanup {
+    fn record(&mut self, path: &Path, result: Result<PathBuf, ApplyFailure>) {
+        match result {
+            Ok(path) => self.retained.push(path),
+            Err(error) => self.recovery.push(format!(
+                "Cannot archive transaction files at {}: {}",
                 path.display(),
                 describe_failure(error)
-            )
-        })
-}
-
-fn checked_move(
-    target: &Target,
-    from: &Path,
-    to: &Path,
-    stamp: &Stamp,
-) -> Result<(), ApplyFailure> {
-    validate_move_path(target, from)?;
-    validate_move_path(target, to)?;
-    if !stamp.matches(from) {
-        return Err(ApplyFailure::Changed);
+            )),
+        }
     }
-    rename_noreplace(from, to).map_err(failed)?;
-    if stamp.matches(to) {
-        return Ok(());
-    }
-    Err(recovery_at(
-        to,
-        format!("content changed during the move from {}", from.display()),
-    ))
-}
-
-fn clean_holdings<'a>(
-    target: &'a Target,
-    holdings: &'a [Holding],
-) -> impl Iterator<Item = String> + 'a {
-    holdings.iter().rev().filter_map(move |holding| {
-        holding.cleanup(target).err().map(|error| {
-            format!(
-                "Cannot clean transaction files at {}: {}",
-                holding.artifact.container.display(),
-                describe_failure(error)
-            )
-        })
-    })
 }
 
 fn retained_holdings(holdings: &[Holding]) -> impl Iterator<Item = String> + '_ {
@@ -380,33 +372,6 @@ fn retained_holdings(holdings: &[Holding]) -> impl Iterator<Item = String> + '_ 
 
 fn recovery_at(path: &Path, reason: String) -> ApplyFailure {
     ApplyFailure::RecoveryRequired(format!("{}: {reason}", path.display()))
-}
-
-fn checked_exchange(
-    target: &Target,
-    (stage, staged): (&Path, &Stamp),
-    (path, existing): (&Path, &Stamp),
-) -> Result<(), ApplyFailure> {
-    use crate::fs_safety::rename_exchange;
-    validate_move_path(target, stage)?;
-    validate_move_path(target, path)?;
-    if !staged.matches(stage) || !existing.matches(path) {
-        return Err(ApplyFailure::Changed);
-    }
-    rename_exchange(stage, path).map_err(failed)?;
-    #[cfg(test)]
-    test_faults::reach_checkpoint(Checkpoint::ConfigurationExchanged, stage);
-    if staged.matches(path) && existing.matches(stage) {
-        return Ok(());
-    }
-    // Neither side can safely be exchanged again once its expected contents are uncertain.
-    Err(recovery_at(
-        path,
-        format!(
-            "configuration changed during publication; related content is at {}",
-            stage.display()
-        ),
-    ))
 }
 
 fn verify_entry(target: &Target, path: &Path, stamp: Option<&Stamp>) -> Result<(), ApplyFailure> {
@@ -423,17 +388,6 @@ fn verify_entry(target: &Target, path: &Path, stamp: Option<&Stamp>) -> Result<(
             path.display()
         )))
     }
-}
-
-fn validate_move_path(target: &Target, path: &Path) -> Result<(), ApplyFailure> {
-    ensure_contained_physical_parent(path, target.root())?;
-    if !path_unprotected(target, path) {
-        return Err(failed(format!(
-            "Git protection changed or could not be checked: {}",
-            path.display()
-        )));
-    }
-    Ok(())
 }
 
 fn reverse_changes(target: &Target, changes: Vec<Undo>) -> Vec<String> {
