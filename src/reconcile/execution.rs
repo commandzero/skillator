@@ -26,9 +26,9 @@ pub(super) fn apply_operation_with(
             expected,
         }
         .publish(item, faults),
-        Operation::Remove { expected, identity } => {
-            remove_materialization(item, expected, *identity)
-        }
+        Operation::Remove {
+            expected, identity, ..
+        } => remove_materialization(item, expected, *identity),
         Operation::Recover {
             artifact,
             artifact_expected,
@@ -500,15 +500,18 @@ pub(crate) fn execute_locked(
             ));
             continue;
         }
-        let git_matches = mutation_paths(&item).into_iter().flatten().all(|path| {
-            expected_git.get(path).is_some_and(|expected| {
-                expected.as_ref().is_ok_and(|expected| {
-                    target_path_facts(target, path)
-                        .ok()
-                        .is_some_and(|current| git_protection_matches(expected, &current))
+        let git_matches = git_protected_paths(&item)
+            .into_iter()
+            .flatten()
+            .all(|path| {
+                expected_git.get(path).is_some_and(|expected| {
+                    expected.as_ref().is_ok_and(|expected| {
+                        target_path_facts(target, path)
+                            .ok()
+                            .is_some_and(|current| git_protection_matches(expected, &current))
+                    })
                 })
-            })
-        });
+            });
         if !git_matches {
             outcomes.push(outcome(
                 &item,

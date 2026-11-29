@@ -25,7 +25,9 @@ impl PlanItem {
             Operation::WriteFile { expected, .. } | Operation::DiscardArtifact { expected } => {
                 require_fingerprint(path, expected)
             }
-            Operation::Remove { expected, identity } => {
+            Operation::Remove {
+                expected, identity, ..
+            } => {
                 require_removal_identity(path, *identity)?;
                 require_fingerprint(path, expected)
             }
@@ -72,7 +74,9 @@ impl PlanItem {
                 };
                 journal.publish(path, expected, stage)
             }
-            Operation::Remove { expected, identity } => journal.displace(path, expected, *identity),
+            Operation::Remove {
+                expected, identity, ..
+            } => journal.displace(path, expected, *identity),
             Operation::DiscardArtifact { expected } => journal.displace(path, expected, None),
             Operation::Recover {
                 artifact,

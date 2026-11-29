@@ -35,12 +35,13 @@ impl<'a> CliSave<'a> {
         mut self,
         scope: Option<&SkillsetScopePlan>,
     ) -> Result<CommandReport, WorkflowError> {
+        let target = self.transaction.target;
         if let Some(scope) = scope {
-            scope.revalidate().map_err(save_error)?;
+            scope.revalidate(target).map_err(save_error)?;
         }
         let result = self
             .transaction
-            .run(|| scope.map_or(Ok(()), SkillsetScopePlan::revalidate))
+            .run(|| scope.map_or(Ok(()), |scope| scope.revalidate(target)))
             .map_err(save_error)?;
         let root = self.transaction.target.root();
         let force = self.transaction.authorization == Authorization::AllGuarded;

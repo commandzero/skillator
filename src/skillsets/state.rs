@@ -215,21 +215,32 @@ impl StateSession {
         })
     }
 
-    pub(crate) fn unchanged(&self) -> Result<bool, String> {
+    pub(crate) fn revalidate(&self, target: &Target) -> Result<(), String> {
+        self.verify_current(target, false)
+    }
+
+    fn verify_current(&self, target: &Target, writing: bool) -> Result<(), String> {
+        if writing || self.fingerprint != Fingerprint::Absent {
+            verify_state_path(target, &self.path, writing)?;
+        }
         let current = read_plain_file(&self.path).map_err(|error| error.to_string())?;
         let fingerprint =
             current.map_or(Fingerprint::Absent, |bytes| Fingerprint::for_bytes(&bytes));
-        Ok(fingerprint == self.fingerprint)
+        if fingerprint != self.fingerprint {
+            return Err(
+                "Skillset reconciliation state changed since preview. Review a new plan."
+                    .to_owned(),
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn save(&self, target: &Target, state: &ScopeState) -> Result<(), String> {
-        if state == &self.state {
+        let changed = state != &self.state;
+        self.verify_current(target, changed)?;
+        if !changed {
             return Ok(());
         }
-        if !self.unchanged()? {
-            return Err("Skillset state changed since planning. Retry the operation.".to_owned());
-        }
-        verify_state_path(target, &self.path, true)?;
         let bytes = serde_saphyr::to_string(&StateDocument { version: 1, state })
             .map_err(|error| error.to_string())?;
         save_bytes(&self.path, bytes.as_bytes(), &self.fingerprint)

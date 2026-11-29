@@ -73,21 +73,25 @@ impl PreparedPlan {
         target: &Target,
         removals: Vec<SkillsetRemoval>,
     ) {
+        let state_path = target.root().join(crate::config::SKILLSET_STATE_PATH);
         for removal in removals {
             if removal.observed == EntryFingerprint::Missing
                 || self.plan.items.iter().any(|item| item.path == removal.path)
             {
                 continue;
             }
-            let (item, facts) = removal.plan(target);
+            let (item, facts) = removal.plan(target, &state_path);
             self.git_facts.insert(item.path.clone(), facts);
+            self.git_facts
+                .entry(state_path.clone())
+                .or_insert_with(|| target_path_facts(target, &state_path));
             self.plan.items.push(item);
         }
     }
 }
 
 impl SkillsetRemoval {
-    fn plan(self, target: &Target) -> (PlanItem, Result<PathFacts, String>) {
+    fn plan(self, target: &Target, state_path: &Path) -> (PlanItem, Result<PathFacts, String>) {
         let facts = target_path_facts(target, &self.path);
         let owner = self.owner.filter(|_| {
             facts
@@ -111,6 +115,7 @@ impl SkillsetRemoval {
         let operation = owner.map_or(Operation::None, |(identity, _)| Operation::Remove {
             expected: self.observed,
             identity: Some(identity),
+            skillset_state: Some(state_path.to_owned()),
         });
         let item = PlanItem {
             path: self.path,

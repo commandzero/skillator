@@ -157,7 +157,7 @@ impl SkillsetScopePlan {
         })
     }
 
-    pub(super) fn revalidate(&self) -> Result<(), SaveError> {
+    pub(super) fn revalidate(&self, target: &Target) -> Result<(), SaveError> {
         if let Ok(Some(catalog)) = &self.catalog
             && !catalog.unchanged().map_err(SaveError::ChangedPlan)?
         {
@@ -165,13 +165,8 @@ impl SkillsetScopePlan {
                 "Skillset catalog changed since preview. Review a new plan.".to_owned(),
             ));
         }
-        if let Ok(state) = &self.state
-            && !state.unchanged().map_err(SaveError::ChangedPlan)?
-        {
-            return Err(SaveError::ChangedPlan(
-                "Skillset reconciliation state changed since preview. Review a new plan."
-                    .to_owned(),
-            ));
+        if let Ok(state) = &self.state {
+            state.revalidate(target).map_err(SaveError::ChangedPlan)?;
         }
         Ok(())
     }
@@ -186,10 +181,10 @@ impl SkillsetScopePlan {
         ),
         diagnostics: &mut Vec<ReportDiagnostic>,
     ) -> Result<ApplyResult, WorkflowError> {
-        self.revalidate().map_err(save_error)?;
+        self.revalidate(target).map_err(save_error)?;
         if let Some(edit) = configuration {
             let cleanup = edit
-                .publish_checked(target, || self.revalidate())
+                .publish_checked(target, || self.revalidate(target))
                 .map_err(save_error)?;
             super::cli_save::append_transaction_diagnostics(
                 diagnostics,

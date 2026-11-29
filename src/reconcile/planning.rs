@@ -375,6 +375,7 @@ pub(super) fn disabled_entries(
                     Operation::Remove {
                         expected: entry.fingerprint().clone(),
                         identity: None,
+                        skillset_state: None,
                     }
                 },
             }

@@ -36,6 +36,10 @@ Skillator SHALL only remove a former Skillset Materialization when its managemen
 - **WHEN** a state record points to an occupied path outside the configured Skill Directory or names a different Expected Entry
 - **THEN** reconciliation blocks removal even when the recorded filesystem identity and content match the occupant
 
+#### Scenario: Git protection changes on the ownership state file
+- **WHEN** Git starts tracking or staging the scope-local reconciliation state after a removal is planned
+- **THEN** reconciliation blocks the removal even if the state file contents are unchanged
+
 ### Requirement: Skillset reconciliation state stays local to each scope
 User and Repo reconciliation state SHALL be independent of Library delivery and desired configuration. Repo reconciliation state SHALL be ignored by Git and confined to the active checkout. User Scope reconciliation state SHALL remain local to the User Scope. Check mode SHALL inspect without persisting changes to this state.
 

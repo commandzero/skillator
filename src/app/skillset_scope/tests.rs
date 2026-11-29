@@ -38,16 +38,46 @@ impl Fixture {
         }
     }
 
-    fn select_skillset(&self, config: &RepositoryConfig) -> RepositoryConfig {
+    fn with_skillset(&self, config: &RepositoryConfig, enabled: bool) -> RepositoryConfig {
         let mut directories = config.skill_directories().to_vec();
-        directories[0].set_skillset(self.id.clone(), true);
+        directories[0].set_skillset(self.id.clone(), enabled);
         config.with_skill_directories(directories).unwrap()
     }
 
     fn prepare_user_save(&self) -> PreparedUserScopeSave {
         let session = UserScopeWorkflow::load(&self.paths).unwrap();
-        let desired = self.select_skillset(&session.config);
+        let desired = self.with_skillset(&session.config, true);
         UserScopeWorkflow::prepare_save(&self.paths, &session, desired).unwrap()
+    }
+
+    fn init_repo(&self) -> PathBuf {
+        let root = self.temp.path().join("repo");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        root
+    }
+
+    fn repo_with_skillset(&self) -> TargetSession {
+        let root = self.init_repo();
+        let report = TargetWorkflow::mutate_skillset(
+            &self.paths,
+            &root,
+            ScopeSkillsetEdit {
+                selector: "development",
+                directory: None,
+                enable: true,
+            },
+            SyncMode::Apply { force: false },
+        )
+        .unwrap();
+        assert_eq!(report.exit_status, 0, "{report:?}");
+        TargetWorkflow::load(&root).unwrap()
     }
 }
 
@@ -89,21 +119,13 @@ fn user_save_rolls_back_new_configuration_when_catalog_changes_after_publication
 #[test]
 fn repository_save_restores_original_configuration_when_state_changes_after_publication() {
     let fixture = Fixture::new();
-    let root = fixture.temp.path().join("repo");
-    assert!(
-        std::process::Command::new("git")
-            .args(["init", "--quiet"])
-            .arg(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let root = fixture.init_repo();
     let initial = TargetWorkflow::load(&root).unwrap();
     let config = root.join(LOCAL_TARGET_CONFIG);
     save_repository(&config, &initial.config, &Fingerprint::Absent).unwrap();
     let original = fs::read(&config).unwrap();
     let session = TargetWorkflow::load(&root).unwrap();
-    let desired = fixture.select_skillset(&session.config);
+    let desired = fixture.with_skillset(&session.config, true);
     let prepared = TargetWorkflow::prepare_save(&fixture.paths, &session, desired).unwrap();
     let concurrent_state = root.join(SKILLSET_STATE_PATH);
     let state_to_change = concurrent_state.clone();
@@ -121,6 +143,84 @@ fn repository_save_restores_original_configuration_when_state_changes_after_publ
     assert_eq!(fs::read(config).unwrap(), original);
     assert_eq!(fs::read(concurrent_state).unwrap(), b"newer state");
     assert!(!root.join(SKILL_ENTRY).exists());
+}
+
+#[test]
+fn repository_save_rejects_byte_identical_state_staged_during_publication() {
+    let fixture = Fixture::new();
+    let session = fixture.repo_with_skillset();
+    let root = session.target.root();
+    let config = root.join(LOCAL_TARGET_CONFIG);
+    let state = root.join(SKILLSET_STATE_PATH);
+    let previous_config = fs::read(&config).unwrap();
+    let previous_state = fs::read(&state).unwrap();
+    let desired = fixture.with_skillset(&session.config, false);
+    let plan = TargetWorkflow::prepare_save(&fixture.paths, &session, desired).unwrap();
+
+    let repository = root.to_owned();
+    on_next_checkpoint(Checkpoint::ConfigurationPublished, move |path| {
+        assert!(!fs::read_to_string(path).unwrap().contains("skillsets:"));
+        stage_state(&repository);
+    });
+    let result = TargetWorkflow::commit_save(plan, Authorization::SafeOnly);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("is tracked or staged")
+    );
+    let preserved_files = (fs::read(config).unwrap(), fs::read(state).unwrap());
+    assert_eq!(preserved_files, (previous_config, previous_state));
+    assert!(root.join(SKILL_ENTRY).is_symlink());
+}
+
+#[test]
+fn skillset_removal_rechecks_git_protection_of_its_ownership_state() {
+    let fixture = Fixture::new();
+    let session = fixture.repo_with_skillset();
+    let target = &session.target;
+    let desired = fixture.with_skillset(&session.config, false);
+    let (library, _) = load_library_snapshot(&fixture.paths).unwrap();
+    let locks = TargetLocks::acquire(&[target]).unwrap();
+    let scope = SkillsetScopePlan::prepare(
+        &fixture.paths,
+        target,
+        (&session.config, &desired),
+        &library,
+    )
+    .unwrap();
+    let mut plan = scope
+        .reconciliation(target, (&library, &RepositorySkillExceptions::new()), locks)
+        .unwrap();
+
+    let state = StateSession::load(target).unwrap();
+    stage_state(target.root());
+    let result = execute_locked(
+        &mut plan,
+        Authorization::AllGuarded,
+        (target, scope.config(), &library),
+    );
+    assert!(result.outcomes().iter().any(|outcome| {
+        outcome.action == Action::RemoveUnmanaged && outcome.outcome == Outcome::Blocked
+    }));
+    assert!(target.root().join(SKILL_ENTRY).is_symlink());
+    assert!(
+        state
+            .save(target, &state.state)
+            .unwrap_err()
+            .contains("is tracked or staged")
+    );
+}
+
+fn stage_state(repository: &Path) {
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(repository)
+            .args(["add", "-f", "--", SKILLSET_STATE_PATH])
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 #[test]

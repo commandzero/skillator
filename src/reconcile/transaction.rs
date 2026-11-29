@@ -186,7 +186,7 @@ fn mark_reversed_outcomes(outcomes: &mut [ApplyOutcome], restored: bool) {
 }
 
 fn mutations_unprotected(prepared: &PreparedPlan, target: &Target, item: &PlanItem) -> bool {
-    mutation_paths(item).into_iter().flatten().all(|path| {
+    git_protected_paths(item).into_iter().flatten().all(|path| {
         let expected = prepared
             .git_facts
             .get(path)

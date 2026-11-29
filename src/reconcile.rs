@@ -73,6 +73,7 @@ enum Operation {
     Remove {
         expected: EntryFingerprint,
         identity: Option<EntryIdentity>,
+        skillset_state: Option<PathBuf>,
     },
     Recover {
         artifact: PathBuf,
@@ -342,7 +343,7 @@ fn capture_git_facts(
 ) -> std::collections::BTreeMap<PathBuf, Result<PathFacts, String>> {
     plan.items
         .iter()
-        .flat_map(|item| mutation_paths(item).into_iter().flatten())
+        .flat_map(|item| git_protected_paths(item).into_iter().flatten())
         .map(|path| {
             let facts = target_path_facts(target, path);
             (path.to_owned(), facts)
@@ -350,11 +351,12 @@ fn capture_git_facts(
         .collect()
 }
 
-fn mutation_paths(item: &PlanItem) -> [Option<&Path>; 2] {
+fn git_protected_paths(item: &PlanItem) -> [Option<&Path>; 2] {
     [
         Some(item.path.as_path()),
         match &item.operation {
             Operation::Recover { destination, .. } => Some(destination.as_path()),
+            Operation::Remove { skillset_state, .. } => skillset_state.as_deref(),
             _ => None,
         },
     ]
