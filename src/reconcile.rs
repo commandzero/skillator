@@ -529,7 +529,9 @@ impl FaultInjector for NoFaults {
 }
 
 #[cfg(test)]
-pub(crate) use self::test_faults::{fail_next_staging_at, on_next_staging};
+pub(crate) use self::test_faults::{
+    Checkpoint, fail_next_staging_at, on_next_checkpoint, on_next_staging,
+};
 
 #[cfg(test)]
 mod test_faults;

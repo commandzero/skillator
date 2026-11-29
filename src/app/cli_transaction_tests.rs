@@ -52,17 +52,60 @@ impl Fixture {
         (destination, config)
     }
 
-    fn force_target_link(&self) -> CommandReport {
-        TargetWorkflow::mutate_enablement(
-            &self.paths,
-            &self.target,
-            &self.selector,
-            None,
-            Some(MaterializationKind::Linked),
-            SyncMode::Apply { force: true },
-        )
+    fn link(&self, scope: Scope) -> CommandReport {
+        let materialization = Some(MaterializationKind::Linked);
+        match scope {
+            Scope::Target => TargetWorkflow::mutate_enablement(
+                &self.paths,
+                &self.target,
+                &self.selector,
+                None,
+                materialization,
+                SyncMode::Apply { force: true },
+            ),
+            Scope::User => UserScopeWorkflow::mutate_enablement(
+                &self.paths,
+                &self.selector,
+                materialization,
+                SyncMode::Apply { force: false },
+            ),
+        }
         .unwrap()
     }
+}
+
+enum Scope {
+    Target,
+    User,
+}
+
+fn assert_aborted(report: &CommandReport) {
+    assert_eq!(report.exit_status, 1, "{report:#?}");
+    assert_eq!(report.status, ReportStatus::NotConverged, "{report:#?}");
+}
+
+fn assert_original_target(destination: &Path, config: &Path) {
+    assert_eq!(fs::read(config).unwrap(), ORIGINAL);
+    assert_eq!(fs::read_to_string(destination).unwrap(), "keep my file");
+}
+
+fn assert_link_rolled_back(report: &CommandReport) {
+    assert!(
+        report.changes.iter().any(|change| {
+            change.path == DESTINATION && change.outcome == ReportOutcome::RolledBack
+        }),
+        "{report:#?}"
+    );
+}
+
+fn assert_recovery_at(report: &CommandReport, path: &Path) {
+    assert!(
+        report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "recovery_required"
+                && diagnostic.message.contains(path.to_str().unwrap())
+        }),
+        "{report:#?}"
+    );
 }
 
 #[test]
@@ -71,11 +114,10 @@ fn target_cli_rolls_back_a_forced_edit_when_staging_fails() {
     let (destination, config) = fixture.guarded_target();
     crate::reconcile::fail_next_staging_at(destination.clone());
 
-    let report = fixture.force_target_link();
+    let report = fixture.link(Scope::Target);
 
-    assert_eq!(report.exit_status, 1, "{report:#?}");
-    assert_eq!(fs::read(config).unwrap(), ORIGINAL);
-    assert_eq!(fs::read_to_string(destination).unwrap(), "keep my file");
+    assert_aborted(&report);
+    assert_original_target(&destination, &config);
     assert!(!fixture.target.join(".agents/.gitignore").exists());
     assert!(!fixture.paths.target_registry().exists());
 }
@@ -86,15 +128,9 @@ fn user_cli_rolls_back_a_first_edit_when_staging_fails() {
     let destination = fixture.paths.home().join(DESTINATION);
     crate::reconcile::fail_next_staging_at(destination.clone());
 
-    let report = UserScopeWorkflow::mutate_enablement(
-        &fixture.paths,
-        &fixture.selector,
-        Some(MaterializationKind::Linked),
-        SyncMode::Apply { force: false },
-    )
-    .unwrap();
+    let report = fixture.link(Scope::User);
 
-    assert_eq!(report.exit_status, 1, "{report:#?}");
+    assert_aborted(&report);
     assert!(!fixture.paths.user_config().exists());
     assert!(!destination.parent().unwrap().exists());
     assert!(!fixture.paths.home().join(".agents").exists());
@@ -109,18 +145,10 @@ fn user_cli_rolls_back_when_a_link_source_disappears_during_configuration_write(
         false
     });
 
-    let report = UserScopeWorkflow::mutate_enablement(
-        &fixture.paths,
-        &fixture.selector,
-        Some(MaterializationKind::Linked),
-        SyncMode::Apply { force: false },
-    )
-    .unwrap();
+    let report = fixture.link(Scope::User);
 
-    assert_eq!(report.exit_status, 1, "{report:#?}");
-    assert!(report.changes.iter().any(|change| {
-        change.path == DESTINATION && change.outcome == ReportOutcome::RolledBack
-    }));
+    assert_aborted(&report);
+    assert_link_rolled_back(&report);
     assert!(!fixture.paths.home().join(".agents").exists());
 }
 
@@ -133,14 +161,11 @@ fn target_cli_restores_replaced_content_when_configuration_cannot_be_staged() {
     let original_inode = fs::symlink_metadata(&destination).unwrap().ino();
     crate::reconcile::fail_next_staging_at(config.clone());
 
-    let report = fixture.force_target_link();
+    let report = fixture.link(Scope::Target);
 
-    assert_eq!(report.exit_status, 1, "{report:#?}");
-    assert!(report.changes.iter().any(|change| {
-        change.path == DESTINATION && change.outcome == ReportOutcome::RolledBack
-    }));
-    assert_eq!(fs::read(&config).unwrap(), ORIGINAL);
-    assert_eq!(fs::read_to_string(&destination).unwrap(), "keep my file");
+    assert_aborted(&report);
+    assert_link_rolled_back(&report);
+    assert_original_target(&destination, &config);
     assert_eq!(
         fs::symlink_metadata(&destination).unwrap().ino(),
         original_inode
@@ -162,17 +187,14 @@ fn target_cli_preserves_concurrent_changes_and_reports_the_retained_backup() {
         false
     });
 
-    let report = fixture.force_target_link();
+    let report = fixture.link(Scope::Target);
 
-    assert_eq!(report.exit_status, 1, "{report:#?}");
+    assert_aborted(&report);
     assert_eq!(fs::read(&config).unwrap(), ORIGINAL);
     assert_eq!(fs::read_to_string(&destination).unwrap(), "concurrent edit");
     let saved = retained_backup(&destination);
     assert_eq!(fs::read_to_string(&saved).unwrap(), "keep my file");
-    assert!(report.diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "recovery_required"
-            && diagnostic.message.contains(saved.to_str().unwrap())
-    }));
+    assert_recovery_at(&report, &saved);
 }
 
 fn retained_backup(destination: &Path) -> PathBuf {
@@ -190,4 +212,65 @@ fn retained_backup(destination: &Path) -> PathBuf {
         .map(|path| path.join(SKILL))
         .find(|path| path.is_file())
         .expect("original occupant remains in its backup")
+}
+
+#[test]
+fn repair_rolls_back_if_its_unchanged_configuration_is_edited_before_commit() {
+    use crate::reconcile::{Checkpoint, on_next_checkpoint};
+
+    let fixture = Fixture::new();
+    assert_eq!(fixture.link(Scope::User).exit_status, 0);
+    let destination = fixture.paths.home().join(DESTINATION);
+    fs::remove_file(&destination).unwrap();
+    on_next_checkpoint(Checkpoint::ConfigurationPublished, |config| {
+        fs::write(config, ORIGINAL).unwrap();
+    });
+
+    let report = fixture.link(Scope::User);
+
+    assert_aborted(&report);
+    assert!(destination.symlink_metadata().is_err());
+    assert_eq!(fs::read(fixture.paths.user_config()).unwrap(), ORIGINAL);
+}
+
+#[test]
+fn configuration_exchange_keeps_unverified_content_in_staging_for_recovery() {
+    use crate::reconcile::{Checkpoint, on_next_checkpoint};
+
+    let fixture = Fixture::new();
+    let (destination, config) = fixture.guarded_target();
+    let relocated = fixture.target.join("externally-moved-configuration");
+    let prior = relocated.clone();
+    let (send, receive) = std::sync::mpsc::channel();
+    on_next_checkpoint(Checkpoint::ConfigurationExchanged, move |stage| {
+        fs::rename(stage, prior).unwrap();
+        fs::write(stage, "unverified configuration").unwrap();
+        send.send(stage.to_owned()).unwrap();
+    });
+
+    let report = fixture.link(Scope::Target);
+    let staged = receive.try_recv().expect("configuration was exchanged");
+
+    assert_aborted(&report);
+    assert_unverified_content_remains_staged(&staged, &config);
+    assert_eq!(fs::read(relocated).unwrap(), ORIGINAL);
+    assert_eq!(fs::read_to_string(destination).unwrap(), "keep my file");
+    assert!(report.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "recovery_required"
+            && diagnostic
+                .message
+                .contains(staged.parent().unwrap().to_str().unwrap())
+    }));
+}
+
+fn assert_unverified_content_remains_staged(staged: &Path, config: &Path) {
+    assert!(staged.exists(), "unverified content should remain staged");
+    assert_eq!(
+        fs::read_to_string(staged).unwrap(),
+        "unverified configuration"
+    );
+    assert_ne!(
+        fs::read_to_string(config).unwrap(),
+        "unverified configuration"
+    );
 }

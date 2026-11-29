@@ -2,6 +2,33 @@ use std::path::{Path, PathBuf};
 
 thread_local! {
     static STAGING_FAILURE: std::cell::RefCell<Option<Fault>> = const { std::cell::RefCell::new(None) };
+    static NEXT_CHECKPOINT: std::cell::RefCell<Option<CheckpointHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Checkpoint {
+    ConfigurationPublished,
+    ConfigurationExchanged,
+}
+
+struct CheckpointHook {
+    checkpoint: Checkpoint,
+    run: Box<dyn FnOnce(&Path)>,
+}
+
+pub(crate) fn on_next_checkpoint(checkpoint: Checkpoint, run: impl FnOnce(&Path) + 'static) {
+    NEXT_CHECKPOINT.set(Some(CheckpointHook {
+        checkpoint,
+        run: Box::new(run),
+    }));
+}
+
+pub(super) fn reach_checkpoint(checkpoint: Checkpoint, path: &Path) {
+    let hook =
+        NEXT_CHECKPOINT.with_borrow_mut(|hook| hook.take_if(|hook| hook.checkpoint == checkpoint));
+    if let Some(hook) = hook {
+        (hook.run)(path);
+    }
 }
 
 struct Fault {

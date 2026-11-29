@@ -418,14 +418,12 @@ fn checked_exchange(
         return Err(ApplyFailure::Changed);
     }
     rename_exchange(stage, path).map_err(failed)?;
-    if staged.matches(path) {
-        if existing.matches(stage) {
-            return Ok(());
-        }
-        if rename_exchange(stage, path).is_ok() {
-            return Err(ApplyFailure::Changed);
-        }
+    #[cfg(test)]
+    test_faults::reach_checkpoint(Checkpoint::ConfigurationExchanged, stage);
+    if staged.matches(path) && existing.matches(stage) {
+        return Ok(());
     }
+    // Neither side can safely be exchanged again once its expected contents are uncertain.
     Err(recovery_at(
         path,
         format!(

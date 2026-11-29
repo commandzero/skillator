@@ -33,11 +33,10 @@ impl ConfigurationEdit<'_> {
         }
     }
 
-    fn publish(
+    fn verify_current(
         &self,
         target: &Target,
-        previous: &EntryFingerprint,
-        journal: &mut Journal<'_>,
+        expected: &EntryFingerprint,
     ) -> Result<(), ApplyFailure> {
         if !path_unprotected(target, self.path) {
             return Err(failed(
@@ -45,7 +44,16 @@ impl ConfigurationEdit<'_> {
             ));
         }
         ensure_contained_physical_parent(self.path, target.root())?;
-        require_fingerprint(self.path, previous)?;
+        require_fingerprint(self.path, expected)
+    }
+
+    fn publish(
+        &self,
+        target: &Target,
+        previous: &EntryFingerprint,
+        journal: &mut Journal<'_>,
+    ) -> Result<(), ApplyFailure> {
+        self.verify_current(target, previous)?;
         if !self.changed() {
             return Ok(());
         }
@@ -146,10 +154,17 @@ impl CliTransaction<'_> {
     ) -> Result<(), ApplyFailure> {
         journal.verify()?;
         self.configuration.publish(self.target, previous, journal)?;
+        #[cfg(test)]
+        test_faults::reach_checkpoint(Checkpoint::ConfigurationPublished, self.configuration.path);
         for item in self.prepared.plan.items() {
             item.verify_cli_source()?;
         }
-        journal.verify()
+        journal.verify()?;
+        // A repair can change the filesystem without adding a configuration undo record.
+        if !self.configuration.changed() {
+            self.configuration.verify_current(self.target, previous)?;
+        }
+        Ok(())
     }
 
     fn perform(&self, item: &PlanItem, journal: &mut Journal<'_>) -> Result<(), ApplyOutcome> {
