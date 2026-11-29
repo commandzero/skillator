@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
 
@@ -13,7 +14,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select preflight scope
+        id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          mode=$(bash scripts/ci-scope.sh "$BASE_SHA" HEAD)
+          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
+
   preflight:
+    needs: scope
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,33 +57,32 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes ripgrep shellcheck rsync
-      - run: bash scripts/preflight.sh
+      - name: Run preflight
+        env:
+          PREFLIGHT_MODE: ${{ needs.scope.outputs.mode }}
+        run: bash scripts/preflight.sh "${PREFLIGHT_MODE:?Missing preflight scope}"
 
-  platform-tests:
-    name: Test ${{ matrix.os }} Rust ${{ matrix.rust }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            rust: 1.97.1
-          - os: ubuntu-24.04
-            rust: 1.97.0
-    runs-on: ${{ matrix.os }}
-    steps:
+  macos-tests:
+    name: Test macos-15 Rust 1.97.1
+    needs: scope
+    if: needs.scope.outputs.mode == 'all'
+    runs-on: macos-15
+    env:
+      RUST_TOOLCHAIN: '1.97.1'
+    steps: &platform-test-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: ${{ matrix.rust }}
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ matrix.rust }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
       - name: Install rsync
         run: |
           if [[ "$RUNNER_OS" == macOS ]]; then
@@ -74,8 +92,15 @@ jobs:
             sudo apt-get install --yes rsync
           fi
       - run: bash scripts/preflight.sh test
-        env:
-          RUST_TOOLCHAIN: ${{ matrix.rust }}
+
+  linux-tests:
+    name: Test ubuntu-24.04 Rust 1.97.0
+    needs: scope
+    if: needs.scope.outputs.mode == 'all'
+    runs-on: ubuntu-24.04
+    env:
+      RUST_TOOLCHAIN: '1.97.0'
+    steps: *platform-test-steps
 
   pr-contract:
     if: github.event_name == 'pull_request'

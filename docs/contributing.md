@@ -3,7 +3,7 @@ type: Playbook
 title: Contributing
 description: Local validation, pull-request checks, and contribution rules.
 status: draft
-generated: { by: openai-codex/gpt-6.1-sol, at: 2026-10-07T05:47:33Z }
+generated: { by: openai-codex/gpt-6.2-sol, at: 2026-11-29T07:47:49Z }
 ---
 
 # Contributing
@@ -17,19 +17,33 @@ bash scripts/preflight.sh
 ```
 
 Setup installs pinned Actionlint, OpenSpec, and OKF under the ignored `.tools` directory.
-ShellCheck, ripgrep, Git, and rsync must be on PATH. Rsync must support `--delete-delay`; install a current rsync when an older system copy lacks it. Rustup selects Rust 1.97.1 even when a system Cargo comes first on PATH.
+Use Node.js 22 for tool setup. ShellCheck, ripgrep, Git, and rsync must be on PATH. The SSH option test needs the OpenSSH client at `/usr/bin/ssh`. Install a current rsync if the system copy lacks `--delete-delay`. Setup and preflight put the selected rustup toolchain's executables ahead of Homebrew Cargo, rustc, rustfmt, and Clippy. The default for development is Rust 1.97.1.
 
 The full preflight runs formatting, strict Clippy, locked behavior tests, library doctests, shell and workflow checks, documentation-bundle validation, main-spec validation, and repository-tool tests.
 Preflight runs Rust tests serially within each test binary. Parallel tests that write executable fixtures and spawn subprocesses can briefly retain writable descriptors across a fork on Linux, causing `Text file busy` when another test executes a new hook. CI platform jobs still run in parallel.
 There are no optional Cargo features, so default and minimal feature sets are identical.
 
 Use `bash scripts/preflight.sh test` for another supported host or compiler.
-Use `bash scripts/preflight.sh policy` for documentation or workflow work that does not change product code.
+Use `bash scripts/preflight.sh policy` to run the policy checks and repository checker tests without running the product suite. CI uses the full preflight for workflow and validator changes.
 
 ```sh
 rustup toolchain install 1.97.0 --profile minimal
 RUST_TOOLCHAIN=1.97.0 bash scripts/preflight.sh test
 ```
+
+## Local equivalents for CI
+
+Ordinary push CI runs on `main`. PRs still run preflight and the PR contract on opening, synchronization, reopening, edits, and when marked ready for review. CI compares the tested merge commit with the PR base, or the new `main` commit with the previous tip on a push. The policy path covers Markdown in `docs/` and `openspec/`, `AGENTS.md`, `README.md`, `CHANGELOG.md`, `CONTEXT.md`, the PR template, and Dependabot configuration. All other changes and missing comparison history select the full path, including source, tests, Cargo inputs, workflows, scripts, and OpenSpec validator configuration.
+
+| CI job | Local command and host |
+| --- | --- |
+| `scope` | From a PR branch, run `bash scripts/ci-scope.sh "$(git merge-base origin/main HEAD)" HEAD`. To reproduce a hosted merge or a push, pass the exact base and tested commit IDs. Run `bash scripts/ci-scope-test.sh` for temporary-repository fixtures. |
+| `preflight` | Run `bash scripts/tools-setup.sh` once, then `bash scripts/preflight.sh all` or `bash scripts/preflight.sh policy` as selected above. Use an Ubuntu 24.04 x86-64 container on Ironhide to match the hosted runner, or Sideswipe for local macOS checks. |
+| `Test macos-15 Rust 1.97.1` | Run `RUST_TOOLCHAIN=1.97.1 bash scripts/preflight.sh test` on Sideswipe. Record its actual macOS version. |
+| `Test ubuntu-24.04 Rust 1.97.0` | After installing Rust 1.97.0 and GNU rsync, run `RUST_TOOLCHAIN=1.97.0 bash scripts/preflight.sh test` on Ironhide. |
+| `pr-contract` | Run the PR metadata command below with the proposed title, actual body file, and committed base and head on either host. |
+
+GitHub runs the jobs and reports their statuses. It also manages Dependabot update PRs on the weekly GitHub Actions and Cargo schedules. Review the resulting PRs through the same contract.
 
 ## Scope and source safety
 
@@ -122,11 +136,15 @@ PR_BODY_FILE=/tmp/pr-body.md bash scripts/preflight.sh pr
 
 ## Required GitHub checks
 
-Require `preflight`, `pr-contract`, and both `Test ... Rust ...` jobs before merge.
-Require the branch to be current with the target branch, and require review of changes to validation code and synchronization receipts.
+After these checks have reported on GitHub, a repository administrator should add these exact GitHub Actions status contexts to the `main` protection rule or ruleset.
 
-CI reruns on PR head, title, body, and base edits. Updating the PR branch after a target-branch change recomputes the merge base.
-Repository administrators must enforce these rules in GitHub; workflow files alone cannot establish branch protection.
+- `scope`
+- `preflight`
+- `pr-contract`
+- `Test macos-15 Rust 1.97.1`
+- `Test ubuntu-24.04 Rust 1.97.0`
+
+Require branches to be up to date before merging. Preserve existing rules and required contexts. Keep review of validation code and synchronization receipts required. On policy-only PRs, both named platform jobs are skipped and satisfy required status checks. Require `scope` as well so classifier failures block merging even when dependent jobs are skipped. Verify the exact contexts against actual PR check runs before applying the rules. [GitHub required-check behavior](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
 
 ## Terminal checks
 
