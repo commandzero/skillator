@@ -3,7 +3,7 @@ type: Playbook
 title: Releasing Skillator
 description: Release compatibility, packaging, publication, and recovery procedures.
 status: draft
-generated: { by: codex/gpt-6, at: 2026-09-07T06:07:29Z }
+generated: { by: openai-codex/gpt-6.2-sol, at: 2026-11-29T07:47:49Z }
 ---
 
 # Releasing Skillator
@@ -89,15 +89,40 @@ If a published release is incomplete or wrong, document the failure and prepare 
 If crates.io publication fails after the GitHub release, leave the release in place and retry the same crate only after checking registry state.
 If the tap update fails, keep the last working formula and retry its reviewed update. Do not rewrite product tags to repair a consumer.
 
-## Local package check
+## Local release candidate checks
 
-Build and exercise the package on its native host before release preparation.
-This produces local files only, and does not claim compatibility on a different host.
+Set `tag` to the version proposed in the checkout's Cargo manifest and dated changelog section. Run these tasks against the exact candidate commit in a clean checkout. A native build needs a C compiler and linker, Git, rsync, the OpenSSH client at `/usr/bin/ssh`, `tar`, and `shasum`. The example builds local files under the ignored `target/` and `dist/` directories.
 
 ```sh
-rustup run 1.97.1 cargo build --release --locked --target aarch64-apple-darwin
-bash scripts/release-package.sh v0.1.0 aarch64-apple-darwin
+tag=v0.1.1
+bash scripts/tools-setup.sh
+rustup toolchain install 1.97.0 --profile minimal
+bash scripts/preflight.sh release "$tag"
+
+target=aarch64-apple-darwin
+bash scripts/release-build.sh "$tag" "$target"
+(cd dist && shasum -a 256 --check "skillator-$tag-$target.tar.gz.sha256")
 ```
 
-Replace the example tag with the checkout's manifest version.
-The v0.1.0 command is a local test only; the existing published release must not be rebuilt or replaced.
+| Release job | Local equivalent |
+| --- | --- |
+| `preflight` | Run release preflight on Ironhide with GNU rsync and the pinned tools. It validates the proposal, runs full preflight on Rust 1.97.1, and tests Rust 1.97.0. Once an approved local tag exists, check `test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$tag^{commit}")"`. |
+| `Build and test aarch64-apple-darwin` | Run the example on Sideswipe with Homebrew rsync. The shared task runs native Rust 1.97.1 tests, builds with the locked dependencies and remapped paths, and tests the extracted archive and the legacy formula's executable move. Run the extracted smoke test on macOS 14 separately to verify the deployment baseline. |
+| `Build and test x86_64-unknown-linux-gnu` | Set `target=x86_64-unknown-linux-gnu` on Ironhide with Ubuntu 24.04 and GNU rsync, then run the shared build and checksum commands. |
+| `Build and test aarch64-unknown-linux-gnu` | Set `target=aarch64-unknown-linux-gnu` inside Ubuntu 24.04 arm64, for example in Sideswipe's ARM VM. Record the host and any emulation used. |
+| `release` | Run `bash scripts/release-test.sh` against its fake GitHub CLI. It tests full-matrix and checksum guards, draft verification, reruns, and failures. Artifact retention, live GitHub draft creation, upload, comparison, and publication are hosted operations. |
+
+To exercise source installation without a registry release, install into a temporary prefix and run the same offline smoke test.
+
+```sh
+install_dir=$(mktemp -d)
+(
+  trap 'rm -rf "$install_dir"' EXIT
+  . scripts/tools-versions.sh
+  select_rust_toolchain "$RUST_DEV_VERSION"
+  cargo install --path . --locked --root "$install_dir"
+  bash scripts/release-smoke-test.sh "$install_dir/bin/skillator" "${tag#v}"
+)
+```
+
+For the macOS 14 baseline, copy the local archive and its sidecar to a matching host, verify the checksum there, extract into a temporary directory, and run `bash scripts/release-smoke-test.sh path/to/extracted/skillator "${tag#v}"`. The local archive task checks the legacy executable move. Test a real Homebrew formula or the crates.io install in its disposable environment as part of the corresponding release procedure.

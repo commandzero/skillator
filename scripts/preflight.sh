@@ -9,8 +9,7 @@ export OPENSPEC_TELEMETRY=0
 # fork can briefly retain another thread's writable descriptor until exec, making
 # a freshly installed hook fail with ETXTBSY. Keep tests within each binary serial.
 export RUST_TEST_THREADS=1
-# Resolve via rustup even when a system Cargo precedes its shims on PATH.
-cargo() { rustup run "${RUST_TOOLCHAIN:-1.97.1}" cargo "$@"; }
+select_rust_toolchain "${RUST_TOOLCHAIN:-$RUST_DEV_VERSION}"
 policy_checks() {
   shellcheck scripts/*.sh
   # The pinned actionlint release prints its bare version on the first line.
@@ -19,6 +18,7 @@ policy_checks() {
   okf --version | rg -F "okf $OKF_VERSION "
   check_lowercase_filenames docs
   bash scripts/filenames-test.sh
+  bash scripts/ci-scope-test.sh
   okf validate docs/
   test "$(openspec --version)" = "$OPENSPEC_VERSION"
   # Open changes belong to individual PRs; unrelated drafts do not block CI.
@@ -49,5 +49,10 @@ case "${1:-all}" in
     test "$(openspec --version)" = "$OPENSPEC_VERSION"
     cargo run --quiet --locked --example repo-check -- pr "$PR_BASE" "$PR_HEAD" "$PR_TITLE" "$PR_BODY_FILE"
     ;;
-  *) echo 'Usage: scripts/preflight.sh [all|test|policy|pr]' >&2; exit 2 ;;
+  release)
+    bash scripts/release-notes-generate.sh "${2:?Usage: scripts/preflight.sh release TAG}"
+    RUST_TOOLCHAIN="$RUST_DEV_VERSION" bash scripts/preflight.sh all
+    RUST_TOOLCHAIN="$RUST_MIN_VERSION" bash scripts/preflight.sh test
+    ;;
+  *) echo 'Usage: scripts/preflight.sh [all|test|policy|pr|release TAG]' >&2; exit 2 ;;
 esac
