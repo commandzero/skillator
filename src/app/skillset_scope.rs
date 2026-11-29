@@ -31,8 +31,13 @@ pub(crate) fn inspect_effective_scope(
     resolve_scope(config, &catalog, &previous)
 }
 
+struct ScopeCatalog {
+    home: PathBuf,
+    session: Result<CatalogSession, String>,
+}
+
 pub(super) struct SkillsetScopePlan {
-    catalog: Result<Option<CatalogSession>, String>,
+    catalog: Option<ScopeCatalog>,
     state: Result<StateSession, String>,
     effective: EffectiveScope,
     prior_direct: BTreeSet<(SkillDirectoryKey, SkillKey)>,
@@ -53,16 +58,14 @@ impl SkillsetScopePlan {
             return None;
         }
         let state = StateSession::load(target);
-        let catalog = if uses_skillsets {
-            crate::remote::load_skillset_catalog(paths.home()).map(Some)
-        } else {
-            Ok(None)
-        };
+        let catalog = uses_skillsets.then(|| ScopeCatalog {
+            home: paths.home().to_owned(),
+            session: crate::remote::load_skillset_catalog(paths.home()),
+        });
+        let catalog_session = catalog.as_ref().map(|input| &input.session);
         let empty = Catalog::default();
-        let definitions = catalog
-            .as_ref()
-            .ok()
-            .and_then(Option::as_ref)
+        let definitions = catalog_session
+            .and_then(|session| session.as_ref().ok())
             .map_or(&empty, |session| &session.catalog);
         let previous = state
             .as_ref()
@@ -70,7 +73,7 @@ impl SkillsetScopePlan {
             .map(|session| session.state.memberships.as_slice())
             .unwrap_or_default();
         let effective = resolve_scope(desired, definitions, previous);
-        let mut diagnostics = scope_diagnostics(&state, &catalog, &effective);
+        let mut diagnostics = scope_diagnostics(&state, catalog_session, &effective);
         let deferred = deferred_members(
             desired,
             &effective,
@@ -119,11 +122,15 @@ impl SkillsetScopePlan {
         if self.effective.config.has_skillsets() {
             prepared.add_skillset_control(target, &self.effective.config);
         }
-        let Ok(state) = &self.state else { return };
         let observed = crate::target::observe(target, &self.effective.config, library);
-        let removals = state
-            .state
-            .entries
+        let records = previous_state(&self.state);
+        let managed_or_enabled_paths = observed
+            .enablements()
+            .filter_map(|entry| entry.path().map(Path::to_path_buf))
+            .chain(records.iter().map(|entry| entry.path(target)))
+            .collect();
+        prepared.exclude_direct_removals(&managed_or_enabled_paths);
+        let removals = records
             .iter()
             .filter(|entry| !self.entry_still_enabled(target, &observed, entry))
             .map(|entry| plan_removal(target, entry, &self.before, library))
@@ -158,17 +165,14 @@ impl SkillsetScopePlan {
     }
 
     pub(super) fn revalidate(&self, target: &Target) -> Result<(), SaveError> {
-        if let Ok(Some(catalog)) = &self.catalog
-            && !catalog.unchanged().map_err(SaveError::ChangedPlan)?
+        if let Some(catalog) = &self.catalog
+            && crate::remote::load_skillset_catalog(&catalog.home) != catalog.session
         {
             return Err(SaveError::ChangedPlan(
                 "Skillset catalog changed since preview. Review a new plan.".to_owned(),
             ));
         }
-        if let Ok(state) = &self.state {
-            state.revalidate(target).map_err(SaveError::ChangedPlan)?;
-        }
-        Ok(())
+        StateSession::revalidate(target, &self.state).map_err(SaveError::ChangedPlan)
     }
 
     pub(super) fn run(
@@ -445,14 +449,14 @@ fn inspect_managed_path(path: &Path) -> EntryFingerprint {
 
 fn scope_diagnostics(
     state: &Result<StateSession, String>,
-    catalog: &Result<Option<CatalogSession>, String>,
+    catalog: Option<&Result<CatalogSession, String>>,
     scope: &EffectiveScope,
 ) -> Vec<ReportDiagnostic> {
     let mut diagnostics = Vec::new();
     if let Err(error) = state {
         diagnostics.push(problem("skillset_state_unavailable", error.clone()));
     }
-    if let Err(error) = catalog {
+    if let Some(Err(error)) = catalog {
         diagnostics.push(problem("skillset_catalog_unavailable", error.clone()));
     }
     for (directory, id) in &scope.unavailable {

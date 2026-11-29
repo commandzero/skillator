@@ -155,7 +155,7 @@ fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CatalogSession {
     pub(crate) catalog: Catalog,
     pub(crate) path: PathBuf,

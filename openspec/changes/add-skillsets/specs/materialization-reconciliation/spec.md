@@ -17,6 +17,10 @@ Save and sync SHALL plan from one validated view of scope configuration, Skillse
 - **WHEN** the Skillset catalog or scope-local reconciliation state changes while Save publishes the desired configuration
 - **THEN** Skillator rejects the stale plan, restores the prior configuration when safe, and preserves any concurrent replacement with recovery instructions
 
+#### Scenario: Catalog origin or reconciliation state availability changes
+- **WHEN** a local or delivered catalog becomes the authoritative source after preview, or previously unavailable reconciliation state becomes valid
+- **THEN** Skillator rejects the stale plan and requires a new preview
+
 #### Scenario: Retry after an interrupted removal
 - **WHEN** a Skillset membership change leaves a verified managed entry pending removal after a failed or interrupted reconciliation
 - **THEN** a later sync still reports the pending entry and applies the same ownership and content checks before removal
@@ -39,6 +43,10 @@ Skillator SHALL only remove a former Skillset Materialization when its managemen
 #### Scenario: Git protection changes on the ownership state file
 - **WHEN** Git starts tracking or staging the scope-local reconciliation state after a removal is planned
 - **THEN** reconciliation blocks the removal even if the state file contents are unchanged
+
+#### Scenario: Direct selection and Skillset claim the same destination
+- **WHEN** a direct removal targets a destination still enabled or recorded for a Skillset
+- **THEN** reconciliation preserves the destination if it remains enabled and otherwise uses Skillset ownership and payload checks for removal
 
 ### Requirement: Skillset reconciliation state stays local to each scope
 User and Repo reconciliation state SHALL be independent of Library delivery and desired configuration. Repo reconciliation state SHALL be ignored by Git and confined to the active checkout. User Scope reconciliation state SHALL remain local to the User Scope. Check mode SHALL inspect without persisting changes to this state.

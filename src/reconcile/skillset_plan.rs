@@ -68,6 +68,12 @@ pub(crate) struct SkillsetRemoval {
 }
 
 impl PreparedPlan {
+    pub(crate) fn exclude_direct_removals(&mut self, paths: &std::collections::BTreeSet<PathBuf>) {
+        self.plan
+            .items
+            .retain(|item| item.action != Action::RemoveUnmanaged || !paths.contains(&item.path));
+    }
+
     pub(crate) fn add_skillset_removals(
         &mut self,
         target: &Target,

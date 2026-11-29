@@ -14,6 +14,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+const STATE_CHANGED: &str =
+    "Skillset reconciliation state changed since preview. Review a new plan.";
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ManagedEntry {
@@ -215,8 +218,15 @@ impl StateSession {
         })
     }
 
-    pub(crate) fn revalidate(&self, target: &Target) -> Result<(), String> {
-        self.verify_current(target, false)
+    pub(crate) fn revalidate(
+        target: &Target,
+        previous: &Result<Self, String>,
+    ) -> Result<(), String> {
+        match previous {
+            Ok(session) => session.verify_current(target, false),
+            Err(error) if Self::load(target).err().as_ref() == Some(error) => Ok(()),
+            Err(_) => Err(STATE_CHANGED.to_owned()),
+        }
     }
 
     fn verify_current(&self, target: &Target, writing: bool) -> Result<(), String> {
@@ -227,10 +237,7 @@ impl StateSession {
         let fingerprint =
             current.map_or(Fingerprint::Absent, |bytes| Fingerprint::for_bytes(&bytes));
         if fingerprint != self.fingerprint {
-            return Err(
-                "Skillset reconciliation state changed since preview. Review a new plan."
-                    .to_owned(),
-            );
+            return Err(STATE_CHANGED.to_owned());
         }
         Ok(())
     }
