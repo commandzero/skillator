@@ -5,6 +5,10 @@
 ### Requirement: Skillset definitions can be managed without the TUI
 `skillator library skillset` SHALL expose `list`, `show`, `create`, `edit`, and `delete` subcommands. `edit` SHALL support renaming, adding members, and removing members. Member selectors SHALL use the canonical Skill selector form. Reports SHALL include the stable Skillset identifier, display name, member Skill Keys, and resolution state where applicable. Delivered follower definitions SHALL be read-only.
 
+#### Scenario: Delete a Skillset with an unknown identifier
+- **WHEN** deletion targets a well-formed identifier that has no current definition
+- **THEN** Skillator reports an unknown Skillset and leaves the catalog unchanged
+
 #### Scenario: Author a Skillset from a script
 - **WHEN** the user previews and applies creation of a named Skillset with canonical Skill selectors
 - **THEN** preview performs no writes and application publishes the definition in the Library catalog

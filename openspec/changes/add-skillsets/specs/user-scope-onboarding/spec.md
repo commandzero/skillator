@@ -13,6 +13,11 @@ User Scope Save and sync SHALL reconcile links and copies in configured home-rel
 - **WHEN** User Scope has an active member of a Skillset and the selected Repo directory has no contribution for that Skill
 - **THEN** the Repo tab displays that Skill as inherited from User Scope
 
+#### Scenario: Inherit a recorded User Skillset member without a materialization
+- **WHEN** a selected User Skillset member recorded at User Save or sync is unresolved or its materialization is missing or damaged
+- **THEN** the Repo tab still displays its inherited selection and uses the current Library availability to determine whether the link action is available
+- **AND** later catalog edits affect inherited membership after User Save or sync
+
 ### Requirement: Individual User Scope Enablements can be edited without the TUI
 `skillator user link <selector>` and `skillator user copy <selector>` SHALL add or update one individual selection and reconcile the requested Materialization. `skillator user remove <selector>` SHALL remove the matching individual selection. When User Scope Configuration is absent, the first link, copy, or Skillset activation SHALL prepare version 1 configuration with the `agents` directory at `.agents/skills`. User Scope commands SHALL use existing home-relative containment and reconciliation rules without Git inspection or control-file changes.
 

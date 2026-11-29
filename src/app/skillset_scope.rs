@@ -77,7 +77,7 @@ impl SkillsetScopePlan {
             (definitions, library),
             &mut diagnostics,
         );
-        let before = direct_entries_without_records(original, previous_state(&state));
+        let before = direct_entries_without_records(original, previous_state(&state), library);
         let prior_direct = original
             .enablements()
             .iter()
@@ -115,12 +115,7 @@ impl SkillsetScopePlan {
         Ok(prepared)
     }
 
-    pub(super) fn extend_plan(
-        &self,
-        target: &Target,
-        prepared: &mut PreparedPlan,
-        library: &LibrarySnapshot,
-    ) {
+    fn extend_plan(&self, target: &Target, prepared: &mut PreparedPlan, library: &LibrarySnapshot) {
         if self.effective.config.has_skillsets() {
             prepared.add_skillset_control(target, &self.effective.config);
         }
@@ -130,34 +125,36 @@ impl SkillsetScopePlan {
             .state
             .entries
             .iter()
-            .filter_map(|entry| {
-                let path = entry.path(target);
-                let still_enabled = observed
-                    .enablements()
-                    .any(|item| item.path() == Some(&path))
-                    || self.effective.config.enablements().iter().any(|item| {
-                        item.directory() == &entry.directory
-                            && item.skill() == &entry.skill
-                            && (library.resolve(item.skill()).is_none()
-                                || self
-                                    .effective
-                                    .unavailable
-                                    .iter()
-                                    .any(|(directory, _)| directory == item.directory()))
-                    });
-                if still_enabled {
-                    return None;
-                }
-                let observed = inspect_managed_path(&path);
-                let owner = entry.ownership(&path, &observed);
-                Some(SkillsetRemoval {
-                    path,
-                    observed,
-                    owner,
-                })
-            })
+            .filter(|entry| !self.entry_still_enabled(target, &observed, entry))
+            .map(|entry| plan_removal(target, entry, &self.before, library))
             .collect();
         prepared.add_skillset_removals(target, removals);
+    }
+
+    fn entry_still_enabled(
+        &self,
+        target: &Target,
+        observed: &crate::target::ObservedState,
+        entry: &ManagedEntry,
+    ) -> bool {
+        let path = entry.path(target);
+        self.has_unavailable_contribution(entry)
+            || observed.enablements().any(|item| {
+                item.path() == Some(&path)
+                    || item.unresolved()
+                        && item.enablement().directory() == &entry.directory
+                        && item.enablement().skill() == &entry.skill
+            })
+    }
+
+    fn has_unavailable_contribution(&self, entry: &ManagedEntry) -> bool {
+        self.effective.unavailable.iter().any(|(directory, id)| {
+            directory == &entry.directory
+                && self
+                    .effective
+                    .contributors(directory, &entry.skill)
+                    .any(|contributor| contributor == id)
+        })
     }
 
     pub(super) fn revalidate(&self) -> Result<(), WorkflowError> {
@@ -379,18 +376,44 @@ fn previous_state(state: &Result<StateSession, String>) -> &[ManagedEntry] {
 fn direct_entries_without_records(
     original: &RepositoryConfig,
     previous: &[ManagedEntry],
+    library: &LibrarySnapshot,
 ) -> RepositoryConfig {
     let entries = original
         .enablements()
         .iter()
         .filter(|entry| {
             !previous.iter().any(|record| {
-                &record.directory == entry.directory() && &record.skill == entry.skill()
+                &record.directory == entry.directory()
+                    && &record.skill == entry.skill()
+                    && record.has_expected_path(original, library)
             })
         })
         .cloned()
         .collect();
     config_with_entries(original, entries)
+}
+
+fn plan_removal(
+    target: &Target,
+    entry: &ManagedEntry,
+    original: &RepositoryConfig,
+    library: &LibrarySnapshot,
+) -> SkillsetRemoval {
+    let path = entry.path(target);
+    let (observed, owner) = if entry.has_expected_path(original, library) {
+        let observed = inspect_managed_path(&path);
+        let owner = entry.ownership(&path, &observed);
+        (observed, owner)
+    } else if entry.path_is_missing(target) {
+        (EntryFingerprint::Missing, None)
+    } else {
+        (EntryFingerprint::Uninspectable, None)
+    };
+    SkillsetRemoval {
+        path,
+        observed,
+        owner,
+    }
 }
 
 fn config_with_entries(config: &RepositoryConfig, entries: Vec<Enablement>) -> RepositoryConfig {

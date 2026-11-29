@@ -1,11 +1,12 @@
 //! Local evidence for materializations that outlive earlier Skillset membership.
 
 use super::{Membership, read_plain_file};
-use crate::config::{Fingerprint, SKILLSET_STATE_PATH, parse_yaml, save_bytes};
+use crate::config::{Fingerprint, RepositoryConfig, SKILLSET_STATE_PATH, parse_yaml, save_bytes};
 use crate::domain::{RepositoryRelativePath, SkillDirectoryKey, SkillKey};
 use crate::fs_safety::{EntryIdentity, PhysicalDirectory};
+use crate::library::LibrarySnapshot;
 use crate::materialization::{EntryFingerprint, TreeEntry};
-use crate::target::Target;
+use crate::target::{Target, expected_entry_name};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -59,6 +60,27 @@ impl ManagedEntry {
 
     pub(crate) fn path(&self, target: &Target) -> PathBuf {
         target.root().join(self.path.as_str())
+    }
+
+    pub(crate) fn has_expected_path(
+        &self,
+        config: &RepositoryConfig,
+        library: &LibrarySnapshot,
+    ) -> bool {
+        let directory = config
+            .skill_directories()
+            .iter()
+            .find(|directory| directory.key() == &self.directory);
+        directory
+            .zip(expected_entry_name(&self.skill, library))
+            .is_some_and(|(directory, name)| {
+                Path::new(directory.path().as_str()).join(name) == Path::new(self.path.as_str())
+            })
+    }
+
+    pub(crate) fn path_is_missing(&self, target: &Target) -> bool {
+        entry_identity(&self.path(target))
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     }
 
     pub(crate) fn ownership(

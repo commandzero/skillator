@@ -186,10 +186,7 @@ fn stage_edit(
             (name, id)
         }
         CatalogEdit::Delete { selector } => {
-            let id = match selector.strip_prefix("id:") {
-                Some(id) => SkillsetId::try_from(id.to_owned()).map_err(invalid_skillset)?,
-                None => select(session, &selector)?.clone(),
-            };
+            let id = select(session, &selector)?.clone();
             staged.delete(&id);
             (selector, id)
         }

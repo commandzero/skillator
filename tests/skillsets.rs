@@ -39,9 +39,8 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str], status: i32) -> Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_skillator"))
-            .current_dir(self.repo.path())
-            .env("HOME", self.home.path())
+        let output = self
+            .command_process()
             .args(args)
             .arg("--format=json")
             .output()
@@ -54,6 +53,14 @@ impl Fixture {
             String::from_utf8_lossy(&output.stderr)
         );
         serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn command_process(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_skillator"));
+        command
+            .current_dir(self.repo.path())
+            .env("HOME", self.home.path());
+        command
     }
 
     fn create(&self, name: &str, members: &[&str]) -> String {
@@ -162,6 +169,49 @@ fn live_membership_and_unavailable_definitions_reconcile_explicitly() {
     fixture.command(&["user", "skillset", "disable", &format!("id:{id}")], 0);
     assert!(!entry(fixture.home.path(), "diagnose").exists());
     assert!(!entry(fixture.home.path(), "spec").exists());
+}
+
+#[test]
+fn unavailable_definition_preserves_only_its_contributions() {
+    let fixture = Fixture::new();
+    fixture.create("development", &["local/library:tdd"]);
+    fixture.create("review", &["local/library:tdd", "local/library:diagnose"]);
+    fixture.command(&["user", "skillset", "enable", "development"], 0);
+    fixture.command(&["user", "skillset", "enable", "review"], 0);
+    fixture.command(&["library", "skillset", "delete", "development"], 0);
+    fixture.command(
+        &[
+            "library",
+            "skillset",
+            "edit",
+            "review",
+            "--remove",
+            "local/library:tdd",
+            "--remove",
+            "local/library:diagnose",
+        ],
+        0,
+    );
+    fixture.command(&["sync", "user"], 1);
+    assert!(entry(fixture.home.path(), "tdd").is_symlink());
+    assert!(!entry(fixture.home.path(), "diagnose").is_symlink());
+}
+
+#[test]
+fn delete_rejects_a_well_formed_but_unknown_skillset_id() {
+    let fixture = Fixture::new();
+    let id = format!("id:{}", fixture.create("review", &[]));
+    fixture.command(&["library", "skillset", "delete", &id], 0);
+    let catalog = fixture.home.path().join(".skillator/skillsets.yaml");
+    let before = fs::read(&catalog).unwrap();
+    let report = fixture
+        .command_process()
+        .args(["library", "skillset", "delete", &id])
+        .output()
+        .unwrap();
+    assert_eq!(report.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&report.stderr).contains("Unknown Skillset"));
+    assert_eq!(fs::read(catalog).unwrap(), before);
 }
 
 #[test]
@@ -293,6 +343,46 @@ fn invalid_or_tracked_ownership_state_cannot_authorize_removal() {
     fixture.command(&["sync", "target", "--force"], 1);
     assert!(tdd.is_symlink());
     assert_eq!(fs::read(&metadata).unwrap(), original);
+}
+
+#[test]
+fn managed_entry_must_match_the_configured_directory_and_skill() {
+    for destination in ["unmanaged/skills/tdd", ".agents/skills/manual"] {
+        let fixture = Fixture::new();
+        fixture.create("development", &["local/library:tdd"]);
+        fixture.command(&["target", "skillset", "enable", "development"], 0);
+        let root = fixture.repo.path();
+        let moved = root.join(destination);
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::rename(entry(root, "tdd"), &moved).unwrap();
+        let path = root.join(".agents/skillator-state.yaml");
+        let state = fs::read_to_string(&path).unwrap();
+        let modified = state.replace(".agents/skills/tdd", destination);
+        assert_ne!(modified, state);
+        fs::write(path, modified).unwrap();
+
+        fixture.command(
+            &[
+                "library",
+                "skillset",
+                "edit",
+                "development",
+                "--remove",
+                "local/library:tdd",
+            ],
+            0,
+        );
+        let report = fixture.command(&["sync", "target", "--force"], 1);
+        assert!(
+            report["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|change| { change["path"] == destination && change["outcome"] == "blocked" }),
+            "{report}"
+        );
+        assert!(moved.is_symlink(), "preserve {destination}");
+    }
 }
 
 #[test]

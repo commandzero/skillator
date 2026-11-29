@@ -403,26 +403,15 @@ fn expected_entry_index(
     let mut expected_by_directory: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut expected_names = Vec::new();
     for enablement in config.enablements() {
-        let resolved = library.resolve(enablement.skill());
-        let expected = if enablement.skill().path().as_str() == "." {
-            resolved.and_then(|skill| skill.name()).map(str::to_owned)
-        } else {
-            enablement
-                .skill()
-                .path()
-                .as_str()
-                .rsplit('/')
-                .next()
-                .map(str::to_owned)
-        };
-        if let Some(name) = &expected {
+        let expected = expected_entry_name(enablement.skill(), library);
+        if let Some(name) = expected {
             *expected_by_directory
                 .entry(enablement.directory().as_str().to_owned())
                 .or_default()
-                .entry(name.clone())
+                .entry(name.to_owned())
                 .or_default() += 1;
         }
-        expected_names.push(expected);
+        expected_names.push(expected.map(str::to_owned));
     }
 
     (expected_by_directory, expected_names)

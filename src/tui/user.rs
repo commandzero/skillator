@@ -1,4 +1,8 @@
 //! User-owned directory loading and tab construction.
+
+#[cfg(test)]
+mod tests;
+
 use super::invalid;
 use super::model::{Row, TargetTabScope};
 use super::target::{self, TargetTab};
@@ -37,28 +41,20 @@ pub(super) fn user_enabled_skills(session: &UserScopeSession) -> BTreeSet<SkillK
     if session.config.has_skillsets()
         && let Ok(state) = crate::skillsets::StateSession::load(&session.target)
     {
-        skills.extend(applied_group_members(session, &state.state));
+        // Inheritance follows the membership recorded at User Save or sync.
+        let selected = crate::skillsets::resolve_scope(
+            &session.config,
+            &crate::skillsets::Catalog::default(),
+            &state.state.memberships,
+        );
+        skills.extend(
+            selected
+                .memberships
+                .into_iter()
+                .flat_map(|membership| membership.members),
+        );
     }
     skills
-}
-
-fn applied_group_members<'a>(
-    session: &'a UserScopeSession,
-    state: &'a crate::skillsets::ScopeState,
-) -> impl Iterator<Item = SkillKey> + 'a {
-    state
-        .entries
-        .iter()
-        .filter(|entry| {
-            state.memberships.iter().any(|set| {
-                set.directory == entry.directory
-                    && set.members.contains(&entry.skill)
-                    && session.config.skill_directories().iter().any(|directory| {
-                        directory.key() == &set.directory && directory.skillsets().contains(&set.id)
-                    })
-            }) && entry.path(&session.target).join("SKILL.md").is_file()
-        })
-        .map(|entry| entry.skill.clone())
 }
 
 pub(super) fn tabs(
