@@ -1,5 +1,6 @@
 //! Private bounded backup containers and identity checks.
 use super::*;
+use crate::fs_safety::{EntryIdentity, PhysicalDirectory};
 
 pub(super) fn unique_artifact(parent: &Path, kind: &str) -> PathBuf {
     let sequence = OPERATION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -45,11 +46,34 @@ impl ContainerIdentity {
     }
 
     pub(super) fn remove_empty(self, path: &Path) -> std::io::Result<()> {
-        if self.contents(path)?.is_some() {
-            return Err(std::io::Error::other("backup container is not empty"));
+        let (parent, name) = physical_parent(path)?;
+        let current = parent.child(name)?.identity()?;
+        if Self::from(current) != self {
+            return Err(std::io::Error::other("backup container changed"));
         }
-        fs::remove_dir(path)
+        parent.remove_empty(name, current)
     }
+}
+
+impl From<EntryIdentity> for ContainerIdentity {
+    fn from(entry: EntryIdentity) -> Self {
+        Self {
+            device: entry.device,
+            inode: entry.inode,
+        }
+    }
+}
+
+pub(super) fn physical_parent(
+    path: &Path,
+) -> std::io::Result<(PhysicalDirectory, &std::ffi::OsStr)> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("path has no parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("path has no basename"))?;
+    Ok((PhysicalDirectory::open(parent)?, name))
 }
 
 #[derive(Debug, Clone)]
@@ -68,30 +92,59 @@ impl BackupArtifact {
         Self::create_container(parent, destination, "stage")
     }
 
+    pub(super) fn stage_in(
+        directory: &PhysicalDirectory,
+        parent: &Path,
+        destination: &Path,
+    ) -> Result<Self, ApplyFailure> {
+        Self::create_in(directory, parent, destination, "stage")
+    }
+
     fn create_container(
         parent: &Path,
         destination: &Path,
         kind: &str,
     ) -> Result<Self, ApplyFailure> {
-        use std::os::unix::fs::DirBuilderExt;
+        let directory = PhysicalDirectory::open(parent).map_err(failed)?;
+        Self::create_in(&directory, parent, destination, kind)
+    }
+
+    fn create_in(
+        directory: &PhysicalDirectory,
+        parent: &Path,
+        destination: &Path,
+        kind: &str,
+    ) -> Result<Self, ApplyFailure> {
         let basename = destination
             .file_name()
             .ok_or_else(|| ApplyFailure::Failed("destination has no basename".to_owned()))?;
         loop {
             let container = unique_artifact(parent, kind);
-            match fs::DirBuilder::new().mode(0o700).create(&container) {
-                Ok(()) => {
-                    let identity = ContainerIdentity::read(&container).map_err(failed)?;
-                    return Ok(Self {
-                        payload: container.join(basename),
-                        container,
-                        identity,
-                    });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(failed(error)),
+            if reserve_artifact(directory, parent, &container)? {
+                return Self::identify_created(directory, container, basename);
             }
         }
+    }
+
+    fn identify_created(
+        parent: &PhysicalDirectory,
+        container: PathBuf,
+        basename: &std::ffi::OsStr,
+    ) -> Result<Self, ApplyFailure> {
+        let identity = identify_new_directory(parent, &container)?;
+        Ok(Self {
+            payload: container.join(basename),
+            container,
+            identity,
+        })
+    }
+
+    pub(super) fn open(&self) -> std::io::Result<PhysicalDirectory> {
+        let directory = PhysicalDirectory::open(&self.container)?;
+        if ContainerIdentity::from(directory.identity()?) != self.identity {
+            return Err(std::io::Error::other("backup container changed"));
+        }
+        Ok(directory)
     }
 
     pub(super) fn matches(&self, expected: &EntryFingerprint) -> bool {
@@ -153,4 +206,46 @@ impl BackupArtifact {
         }
         rename_noreplace(&self.payload, destination)
     }
+}
+
+fn reserve_artifact(
+    directory: &PhysicalDirectory,
+    parent: &Path,
+    container: &Path,
+) -> Result<bool, ApplyFailure> {
+    #[cfg(test)]
+    test_faults::reach_checkpoint(Checkpoint::ArtifactParentChecked, parent);
+    if !directory.is_at(parent) {
+        return Err(ApplyFailure::Changed);
+    }
+    let name = container
+        .file_name()
+        .expect("generated container has a basename");
+    match directory.create(name, rustix::fs::Mode::RWXU) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(failed(error)),
+    }
+}
+
+pub(super) fn identify_new_directory(
+    parent: &PhysicalDirectory,
+    path: &Path,
+) -> Result<ContainerIdentity, ApplyFailure> {
+    let name = path.file_name().expect("created directory has a basename");
+    let result = parent.child(name).and_then(|child| {
+        if child.is_at(path) {
+            child.identity()
+        } else {
+            Err(std::io::Error::other(
+                "parent or child changed during creation",
+            ))
+        }
+    });
+    result.map(ContainerIdentity::from).map_err(|error| {
+        ApplyFailure::RecoveryRequired(format!(
+            "A directory created at {} could not be verified: {error}",
+            path.display()
+        ))
+    })
 }

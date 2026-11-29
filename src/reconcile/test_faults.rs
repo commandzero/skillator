@@ -1,5 +1,10 @@
 use std::path::{Path, PathBuf};
 
+pub(super) fn temporary_target() -> tempfile::TempDir {
+    // Use the same physical root that Target selection gives production callers.
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
 thread_local! {
     static STAGING_FAILURE: std::cell::RefCell<Option<Fault>> = const { std::cell::RefCell::new(None) };
     static NEXT_CHECKPOINT: std::cell::RefCell<Option<CheckpointHook>> = const { std::cell::RefCell::new(None) };
@@ -9,6 +14,8 @@ thread_local! {
 pub(crate) enum Checkpoint {
     ConfigurationPublished,
     ConfigurationExchanged,
+    ArtifactParentChecked,
+    ArtifactPayloadVerified,
 }
 
 struct CheckpointHook {

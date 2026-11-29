@@ -540,6 +540,7 @@ mod test_faults;
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+    use test_faults::temporary_target;
 
     #[derive(Default)]
     struct Faults {
@@ -588,7 +589,7 @@ mod tests {
     }
 
     fn assert_concurrent_destination_preserved(initial: Option<&[u8]>, expected: EntryFingerprint) {
-        let root = tempfile::tempdir().unwrap();
+        let root = temporary_target();
         let destination = root.path().join("skill");
         let stage = root.path().join("stage");
         if let Some(initial) = initial {
@@ -677,7 +678,7 @@ mod tests {
 
     #[test]
     fn fault_injection_preserves_content_and_isolates_operations() {
-        let root = tempfile::tempdir().unwrap();
+        let root = temporary_target();
         let first = replacement(root.path(), "first");
         let second = replacement(root.path(), "second");
         let failure = apply_operation_with(
@@ -697,7 +698,7 @@ mod tests {
 
     #[test]
     fn publication_failure_rolls_back_or_retains_recovery_artifact() {
-        let root = tempfile::tempdir().unwrap();
+        let root = temporary_target();
         let rolled_back = replacement(root.path(), &"r".repeat(255));
         let result = apply_operation_with(
             &rolled_back,
@@ -728,7 +729,7 @@ mod tests {
 
     #[test]
     fn backup_deletion_failure_keeps_new_content_and_backup() {
-        let root = tempfile::tempdir().unwrap();
+        let root = temporary_target();
         let item = replacement(root.path(), &"d".repeat(255));
         let result = apply_operation_with(
             &item,

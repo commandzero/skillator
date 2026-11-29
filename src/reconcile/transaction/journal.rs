@@ -1,21 +1,25 @@
 //! Filesystem undo records for a CLI enablement transaction.
 use super::*;
-use std::os::unix::fs::MetadataExt;
+use crate::fs_safety::EntryIdentity;
+use crate::reconcile::artifacts::{identify_new_directory, physical_parent};
+
+mod cleanup;
+use cleanup::Holding;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Stamp {
-    identity: (u64, u64, u32),
+    identity: EntryIdentity,
     fingerprint: EntryFingerprint,
 }
 
 impl Stamp {
     pub(super) fn read(path: &Path) -> Result<Self, ApplyFailure> {
-        let identity = entry_identity(path).map_err(failed)?;
+        let identity = EntryIdentity::read(path).map_err(failed)?;
         let fingerprint = fingerprint(path);
         if matches!(
             fingerprint,
             EntryFingerprint::Missing | EntryFingerprint::Uninspectable
-        ) || entry_identity(path).ok() != Some(identity)
+        ) || EntryIdentity::read(path).ok() != Some(identity)
         {
             return Err(ApplyFailure::Changed);
         }
@@ -28,11 +32,6 @@ impl Stamp {
     fn matches(&self, path: &Path) -> bool {
         Self::read(path).is_ok_and(|stamp| &stamp == self)
     }
-}
-
-fn entry_identity(path: &Path) -> std::io::Result<(u64, u64, u32)> {
-    let metadata = fs::symlink_metadata(path)?;
-    Ok((metadata.dev(), metadata.ino(), metadata.mode()))
 }
 
 enum Undo {
@@ -51,31 +50,6 @@ enum Undo {
         prior: Stamp,
         installed: Stamp,
     },
-}
-
-struct Holding {
-    artifact: BackupArtifact,
-    expected: Vec<Stamp>,
-}
-
-impl Holding {
-    fn cleanup(&self, target: &Target) -> Result<(), ApplyFailure> {
-        ensure_contained_physical_parent(&self.artifact.container, target.root())?;
-        let contents = self
-            .artifact
-            .identity
-            .contents(&self.artifact.container)
-            .map_err(failed)?;
-        if let Some(path) = contents {
-            if path != self.artifact.payload
-                || !self.expected.iter().any(|stamp| stamp.matches(&path))
-            {
-                return Err(ApplyFailure::Changed);
-            }
-            self.artifact.remove_payload().map_err(failed)?;
-        }
-        self.artifact.cleanup_empty()
-    }
 }
 
 pub(super) struct Journal<'a> {
@@ -110,10 +84,11 @@ impl<'a> Journal<'a> {
         match ContainerIdentity::read(path) {
             Ok(_) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(path).map_err(failed)?;
-                let identity = ContainerIdentity::read(path).map_err(|error| {
-                    recovery_at(path, format!("new folder could not be identified: {error}"))
-                })?;
+                let (parent, name) = physical_parent(path).map_err(failed)?;
+                parent
+                    .create(name, rustix::fs::Mode::from_bits_truncate(0o777))
+                    .map_err(failed)?;
+                let identity = identify_new_directory(&parent, path)?;
                 self.undo.push(Undo::Directory {
                     path: path.to_owned(),
                     identity,
@@ -185,6 +160,7 @@ impl<'a> Journal<'a> {
             artifact: holder.clone(),
             expected: Vec::new(),
         });
+        holder.open().map_err(failed)?;
         write(&holder.payload)?;
         let candidate = Stamp::read(&holder.payload)?;
         self.holdings

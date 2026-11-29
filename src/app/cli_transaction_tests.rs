@@ -274,3 +274,54 @@ fn assert_unverified_content_remains_staged(staged: &Path, config: &Path) {
         "unverified configuration"
     );
 }
+
+#[test]
+fn transaction_artifact_creation_stays_inside_the_target_after_a_parent_swap() {
+    use crate::reconcile::{Checkpoint, on_next_checkpoint};
+
+    let fixture = Fixture::new();
+    let (_, config) = fixture.guarded_target();
+    let outside = fixture.paths.home().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let displaced = fixture.target.join("displaced-parent");
+    let swap = (outside.clone(), displaced.clone());
+    on_next_checkpoint(Checkpoint::ArtifactParentChecked, move |parent| {
+        fs::rename(parent, &swap.1).unwrap();
+        std::os::unix::fs::symlink(&swap.0, parent).unwrap();
+    });
+
+    let report = fixture.link(Scope::Target);
+
+    assert_aborted(&report);
+    assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+    assert_eq!(
+        fs::read(displaced.join(config.file_name().unwrap())).unwrap(),
+        ORIGINAL
+    );
+}
+
+#[test]
+fn rollback_retains_a_replacement_at_a_verified_cleanup_path() {
+    use crate::reconcile::{Checkpoint, on_next_checkpoint};
+
+    let fixture = Fixture::new();
+    let (destination, config) = fixture.guarded_target();
+    let (send, receive) = std::sync::mpsc::channel();
+    crate::reconcile::fail_next_staging_at(config.clone());
+    on_next_checkpoint(Checkpoint::ArtifactPayloadVerified, move |payload| {
+        fs::remove_file(payload).unwrap();
+        fs::write(payload, "concurrent replacement").unwrap();
+        send.send(payload.to_owned()).unwrap();
+    });
+
+    let report = fixture.link(Scope::Target);
+    let replacement = receive.try_recv().expect("the cleanup verified a payload");
+
+    assert_aborted(&report);
+    assert_original_target(&destination, &config);
+    assert_eq!(
+        fs::read_to_string(&replacement).unwrap(),
+        "concurrent replacement"
+    );
+    assert_recovery_at(&report, replacement.parent().unwrap());
+}

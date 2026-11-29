@@ -22,6 +22,7 @@ ignore = "0.4"
 is-terminal = "0.4"
 libc = "0.2"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
+rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "2.0"
 serde_json = "1"
