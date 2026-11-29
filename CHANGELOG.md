@@ -4,6 +4,10 @@ Notable user-facing changes are recorded here. Version headings link to the corr
 
 ## [Unreleased]
 
+### Fixed
+
+- Roll back CLI Target and User enablement edits when reconciliation fails, and report where to recover any content that could not be restored safely (#54).
+
 ## [0.1.1] - 2026-11-05
 
 ### Added

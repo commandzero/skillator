@@ -231,17 +231,22 @@ fn write_file(
         return Err(ApplyFailure::Failed("injected staging failure".to_owned()));
     }
     let stage = unique_artifact(parent, "stage");
+    stage_bytes(&stage, bytes)?;
+    publish_with_faults(&stage, &item.path, expected, faults)
+}
+
+pub(super) fn stage_bytes(stage: &Path, bytes: &[u8]) -> Result<(), ApplyFailure> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&stage)
+        .open(stage)
         .map_err(failed)?;
     if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
-        let _ = remove_any(&stage);
+        let _ = remove_any(stage);
         return Err(failed(error));
     }
-    publish_with_faults(&stage, &item.path, expected, faults)
+    Ok(())
 }
 
 fn remove_materialization(
@@ -266,23 +271,16 @@ fn remove_materialization(
     backup.cleanup_empty()
 }
 
-struct MaterializationStage<'a> {
-    source: &'a PathBuf,
-    metadata_name: &'a str,
-    source_expected: &'a EntryFingerprint,
-    kind: &'a MaterializationKind,
-    expected: &'a EntryFingerprint,
+pub(super) struct MaterializationStage<'a> {
+    pub(super) source: &'a PathBuf,
+    pub(super) metadata_name: &'a str,
+    pub(super) source_expected: &'a EntryFingerprint,
+    pub(super) kind: &'a MaterializationKind,
+    pub(super) expected: &'a EntryFingerprint,
 }
 impl MaterializationStage<'_> {
     fn publish(&self, item: &PlanItem, faults: &dyn FaultInjector) -> Result<(), ApplyFailure> {
-        let Self {
-            source_expected,
-            kind,
-            expected,
-            ..
-        } = *self;
-
-        if &fingerprint(&item.path) != expected {
+        if &fingerprint(&item.path) != self.expected {
             return Err(ApplyFailure::Changed);
         }
         let source = self.validate_source()?;
@@ -295,13 +293,16 @@ impl MaterializationStage<'_> {
             return Err(ApplyFailure::Failed("injected staging failure".to_owned()));
         }
         let stage = unique_artifact(parent, "stage");
-        match kind {
-            MaterializationKind::Linked => stage_link(&source, &stage)?,
-            MaterializationKind::Copied => stage_copy(&source, &stage, source_expected)?,
-        }
-        publish_with_faults(&stage, &item.path, expected, faults)
+        self.stage_validated(&source, &stage)?;
+        publish_with_faults(&stage, &item.path, self.expected, faults)
     }
-    fn validate_source(&self) -> Result<PathBuf, ApplyFailure> {
+    pub(super) fn stage_validated(&self, source: &Path, stage: &Path) -> Result<(), ApplyFailure> {
+        match self.kind {
+            MaterializationKind::Linked => stage_link(source, stage),
+            MaterializationKind::Copied => stage_copy(source, stage, self.source_expected),
+        }
+    }
+    pub(super) fn validate_source(&self) -> Result<PathBuf, ApplyFailure> {
         let Self {
             source,
             metadata_name,

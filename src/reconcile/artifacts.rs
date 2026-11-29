@@ -61,12 +61,24 @@ pub(super) struct BackupArtifact {
 
 impl BackupArtifact {
     pub(super) fn create(parent: &Path, destination: &Path) -> Result<Self, ApplyFailure> {
+        Self::create_container(parent, destination, "backup")
+    }
+
+    pub(super) fn stage(parent: &Path, destination: &Path) -> Result<Self, ApplyFailure> {
+        Self::create_container(parent, destination, "stage")
+    }
+
+    fn create_container(
+        parent: &Path,
+        destination: &Path,
+        kind: &str,
+    ) -> Result<Self, ApplyFailure> {
         use std::os::unix::fs::DirBuilderExt;
         let basename = destination
             .file_name()
             .ok_or_else(|| ApplyFailure::Failed("destination has no basename".to_owned()))?;
         loop {
-            let container = unique_artifact(parent, "backup");
+            let container = unique_artifact(parent, kind);
             match fs::DirBuilder::new().mode(0o700).create(&container) {
                 Ok(()) => {
                     let identity = ContainerIdentity::read(&container).map_err(failed)?;

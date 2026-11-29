@@ -22,6 +22,30 @@ pub struct PreparedUserScopeSave {
 }
 
 impl PreparedUserScopeSave {
+    fn commit_cli(self, force: bool) -> Result<CommandReport, WorkflowError> {
+        use super::cli_save::CliSave;
+        use crate::reconcile::ConfigurationEdit;
+
+        let path = self.target.root().join(LOCAL_TARGET_CONFIG);
+        validate_target_config_path(&self.target, &path, "User account")?;
+        let bytes = RepositoryConfigCodec::render(&self.staged).map_err(fatal)?;
+        CliSave {
+            transaction: CliSave::transaction(
+                &self.prepared,
+                (&self.target, &self.staged, &self.library),
+                ConfigurationEdit {
+                    path: &path,
+                    bytes: bytes.as_bytes(),
+                    expected: &self.expected,
+                },
+                force,
+            ),
+            diagnostics: self.diagnostics,
+            configuration_action: None,
+        }
+        .commit()
+    }
+
     pub fn plan(&self) -> &Plan {
         self.prepared.plan()
     }
@@ -197,15 +221,7 @@ impl UserScopeWorkflow {
                 let mut report = if prepared.rejects_apply(force) {
                     prepared.rejected_apply_report()
                 } else {
-                    Self::commit_save(
-                        paths,
-                        prepared,
-                        if force {
-                            Authorization::AllGuarded
-                        } else {
-                            Authorization::SafeOnly
-                        },
-                    )?
+                    prepared.commit_cli(force)?
                 };
                 report.mode = "apply".to_owned();
                 annotate_selector(&mut report, selector);

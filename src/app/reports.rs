@@ -183,7 +183,45 @@ pub(super) fn report_apply(
     force: bool,
     diagnostics: &mut Vec<ReportDiagnostic>,
 ) -> CommandReport {
-    let changes = result
+    append_outcome_diagnostics(root, result, diagnostics);
+    append_directory_diagnostics(root, result, diagnostics);
+    append_enablement_diagnostics(root, result, diagnostics);
+    append_overlap_diagnostics(result, diagnostics);
+    let converged = result.converged();
+    CommandReport {
+        format_version: 1,
+        status: if converged {
+            ReportStatus::InSync
+        } else {
+            ReportStatus::NotConverged
+        },
+        exit_status: if converged { 0 } else { 1 },
+        mode: if force { "sync_force" } else { "sync" }.to_owned(),
+        target: root.to_string_lossy().into_owned(),
+        changes: report_changes(root, result),
+        diagnostics: std::mem::take(diagnostics),
+    }
+}
+
+pub(super) fn report_aborted(
+    root: &Path,
+    result: &ApplyResult,
+    diagnostics: &mut Vec<ReportDiagnostic>,
+) -> CommandReport {
+    append_outcome_diagnostics(root, result, diagnostics);
+    CommandReport {
+        format_version: 1,
+        status: ReportStatus::NotConverged,
+        exit_status: 1,
+        mode: "apply".to_owned(),
+        target: root.to_string_lossy().into_owned(),
+        changes: report_changes(root, result),
+        diagnostics: std::mem::take(diagnostics),
+    }
+}
+
+fn report_changes(root: &Path, result: &ApplyResult) -> Vec<ReportChange> {
+    result
         .outcomes()
         .iter()
         .map(|item| ReportChange {
@@ -199,22 +237,7 @@ pub(super) fn report_apply(
                 Outcome::RecoveryRequired => ReportOutcome::RecoveryRequired,
             },
         })
-        .collect();
-    append_apply_diagnostics(root, result, diagnostics);
-    let converged = result.converged();
-    CommandReport {
-        format_version: 1,
-        status: if converged {
-            ReportStatus::InSync
-        } else {
-            ReportStatus::NotConverged
-        },
-        exit_status: if converged { 0 } else { 1 },
-        mode: if force { "sync_force" } else { "sync" }.to_owned(),
-        target: root.to_string_lossy().into_owned(),
-        changes,
-        diagnostics: std::mem::take(diagnostics),
-    }
+        .collect()
 }
 
 pub(super) fn add_plan_diagnostics(
@@ -283,7 +306,7 @@ pub(super) fn outcome_code(outcome: Outcome) -> &'static str {
     }
 }
 
-fn append_apply_diagnostics(
+fn append_outcome_diagnostics(
     root: &Path,
     result: &ApplyResult,
     diagnostics: &mut Vec<ReportDiagnostic>,
@@ -306,9 +329,6 @@ fn append_apply_diagnostics(
             });
         }
     }
-    append_directory_diagnostics(root, result, diagnostics);
-    append_enablement_diagnostics(root, result, diagnostics);
-    append_overlap_diagnostics(result, diagnostics);
 }
 
 fn append_directory_diagnostics(

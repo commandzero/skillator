@@ -1,5 +1,8 @@
 //! Pure reconciliation planning and guarded execution.
 
+mod transaction;
+pub(crate) use transaction::{CliTransaction, ConfigurationEdit, TransactionResult};
+
 mod recovery;
 use recovery::{plan_recovery, target_path_facts};
 mod artifacts;
@@ -518,7 +521,18 @@ trait FaultInjector {
 }
 
 struct NoFaults;
-impl FaultInjector for NoFaults {}
+impl FaultInjector for NoFaults {
+    #[cfg(test)]
+    fn fail_staging(&self, path: &Path) -> bool {
+        test_faults::staging_failed(path)
+    }
+}
+
+#[cfg(test)]
+pub(crate) use self::test_faults::{fail_next_staging_at, on_next_staging};
+
+#[cfg(test)]
+mod test_faults;
 
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
