@@ -64,9 +64,9 @@ pub(super) struct Journal<'a> {
 }
 
 #[derive(Default)]
-pub(super) struct Cleanup {
-    pub(super) recovery: Vec<String>,
-    pub(super) retained: Vec<PathBuf>,
+pub(crate) struct Cleanup {
+    pub(crate) recovery: Vec<String>,
+    pub(crate) retained: Vec<PathBuf>,
 }
 
 impl<'a> Journal<'a> {

@@ -25,8 +25,6 @@ pub struct PreparedUserScopeSave {
 impl PreparedUserScopeSave {
     fn commit_cli(self, force: bool) -> Result<CommandReport, WorkflowError> {
         use super::cli_save::CliSave;
-        use crate::reconcile::ConfigurationEdit;
-
         let path = self.target.root().join(LOCAL_TARGET_CONFIG);
         validate_target_config_path(&self.target, &path, "User account")?;
         let bytes = RepositoryConfigCodec::render(&self.staged).map_err(fatal)?;
@@ -244,18 +242,22 @@ impl UserScopeWorkflow {
     ) -> Result<CommandReport, WorkflowError> {
         let path = paths.user_config();
         validate_target_config_path(&prepared.target, &path, "User account")?;
-        if let Some(scope) = &prepared.skillsets {
-            scope.revalidate()?;
-        }
-        save_repository(&path, &prepared.staged, &prepared.expected).map_err(save_error)?;
         let mut diagnostics = prepared.diagnostics;
         let result = if let Some(scope) = &prepared.skillsets {
+            let bytes = RepositoryConfigCodec::render(&prepared.staged).map_err(fatal)?;
+            let path = prepared.target.root().join(LOCAL_TARGET_CONFIG);
+            let configuration = ConfigurationEdit {
+                path: &path,
+                bytes: bytes.as_bytes(),
+                expected: &prepared.expected,
+            };
             scope.run(
                 (&mut prepared.prepared, authorization),
-                (&prepared.target, &prepared.library),
+                (&prepared.target, &prepared.library, Some(configuration)),
                 &mut diagnostics,
             )?
         } else {
+            save_repository(&path, &prepared.staged, &prepared.expected).map_err(save_error)?;
             execute(
                 prepared.prepared,
                 authorization,

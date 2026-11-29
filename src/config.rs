@@ -99,6 +99,8 @@ pub enum RenderError {
 pub enum SaveError {
     #[error("Configuration changed since it was loaded; reopen it and try again")]
     Stale,
+    #[error("{0}")]
+    ChangedPlan(String),
     #[error("cannot save configuration: {0}")]
     Io(#[from] std::io::Error),
     #[error(transparent)]

@@ -5,7 +5,7 @@ use crate::config::SKILLSET_STATE_PATH;
 use crate::domain::{Enablement, SkillsetId};
 use crate::materialization::EntryFingerprint;
 use crate::reconcile::{
-    DeferredSkills, ReconcileOptions, SkillsetRemoval, execute_locked,
+    ConfigurationEdit, DeferredSkills, ReconcileOptions, SkillsetRemoval, execute_locked,
     prepare_transition_with_options,
 };
 use crate::skillsets::{
@@ -157,19 +157,20 @@ impl SkillsetScopePlan {
         })
     }
 
-    pub(super) fn revalidate(&self) -> Result<(), WorkflowError> {
+    pub(super) fn revalidate(&self) -> Result<(), SaveError> {
         if let Ok(Some(catalog)) = &self.catalog
-            && !catalog.unchanged().map_err(invalid_skillset)?
+            && !catalog.unchanged().map_err(SaveError::ChangedPlan)?
         {
-            return Err(invalid_skillset(
-                "Skillset catalog changed since preview. Review a new plan.",
+            return Err(SaveError::ChangedPlan(
+                "Skillset catalog changed since preview. Review a new plan.".to_owned(),
             ));
         }
         if let Ok(state) = &self.state
-            && !state.unchanged().map_err(invalid_skillset)?
+            && !state.unchanged().map_err(SaveError::ChangedPlan)?
         {
-            return Err(invalid_skillset(
-                "Skillset reconciliation state changed since preview. Review a new plan.",
+            return Err(SaveError::ChangedPlan(
+                "Skillset reconciliation state changed since preview. Review a new plan."
+                    .to_owned(),
             ));
         }
         Ok(())
@@ -178,10 +179,24 @@ impl SkillsetScopePlan {
     pub(super) fn run(
         &self,
         (prepared, authorization): (&mut PreparedPlan, Authorization),
-        (target, library): (&Target, &LibrarySnapshot),
+        (target, library, configuration): (
+            &Target,
+            &LibrarySnapshot,
+            Option<ConfigurationEdit<'_>>,
+        ),
         diagnostics: &mut Vec<ReportDiagnostic>,
     ) -> Result<ApplyResult, WorkflowError> {
-        self.revalidate()?;
+        self.revalidate().map_err(save_error)?;
+        if let Some(edit) = configuration {
+            let cleanup = edit
+                .publish_checked(target, || self.revalidate())
+                .map_err(save_error)?;
+            super::cli_save::append_transaction_diagnostics(
+                diagnostics,
+                cleanup.recovery,
+                cleanup.retained,
+            );
+        }
         let result = execute_locked(
             prepared,
             authorization,
@@ -294,6 +309,7 @@ impl SkillsetScopePlan {
                     | "skillset_state_unavailable"
                     | "skillset_state_not_saved"
                     | "skillset_pending_removal"
+                    | "recovery_required"
             )
         }) || report.changes.iter().any(|change| {
             matches!(
@@ -508,37 +524,4 @@ pub(super) fn set_skillset_selection(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prepared_user_save_refuses_a_catalog_changed_before_commit() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = AppPaths::new(home.path().to_owned());
-        let (library, _) = load_library_snapshot(&paths).unwrap();
-        let catalog = CatalogSession::local(paths.home()).unwrap();
-        let mut staged = catalog.catalog.clone();
-        let id = staged
-            .edit(None, "development".to_owned(), Vec::new())
-            .unwrap();
-        catalog.save(&staged, &library).unwrap();
-        let session = UserScopeWorkflow::load(&paths).unwrap();
-        let mut directories = session.config.skill_directories().to_vec();
-        directories[0].set_skillset(id.clone(), true);
-        let desired = session.config.with_skill_directories(directories).unwrap();
-        let prepared = UserScopeWorkflow::prepare_save(&paths, &session, desired).unwrap();
-        let open_catalog = CatalogSession::local(paths.home()).unwrap();
-        staged
-            .edit(Some(&id), "engineering".to_owned(), Vec::new())
-            .unwrap();
-        open_catalog.save(&staged, &library).unwrap();
-        let result = UserScopeWorkflow::commit_save(&paths, prepared, Authorization::SafeOnly);
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("catalog changed since preview")
-        );
-        assert!(!paths.user_config().exists());
-    }
-}
+mod tests;

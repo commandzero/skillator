@@ -13,6 +13,10 @@ Save and sync SHALL plan from one validated view of scope configuration, Skillse
 - **WHEN** a Skillset definition changes after the user previews a Save but before apply
 - **THEN** Skillator reports the stale definition for affected work and requires a new preview before applying that work
 
+#### Scenario: A reconciliation input changes during configuration publication
+- **WHEN** the Skillset catalog or scope-local reconciliation state changes while Save publishes the desired configuration
+- **THEN** Skillator rejects the stale plan, restores the prior configuration when safe, and preserves any concurrent replacement with recovery instructions
+
 #### Scenario: Retry after an interrupted removal
 - **WHEN** a Skillset membership change leaves a verified managed entry pending removal after a failed or interrupted reconciliation
 - **THEN** a later sync still reports the pending entry and applies the same ownership and content checks before removal

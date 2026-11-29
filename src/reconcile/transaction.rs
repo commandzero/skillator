@@ -1,76 +1,12 @@
-//! Apply CLI enablement edits with one undo journal and a final configuration write.
+//! Apply scoped edits with an undo journal.
 use super::*;
-use crate::config::{Fingerprint, SaveError};
-use crate::fs_safety::PhysicalDirectory;
+use crate::config::SaveError;
 
+mod configuration;
 mod journal;
 mod operations;
+pub(crate) use configuration::ConfigurationEdit;
 use journal::Journal;
-
-pub(crate) struct ConfigurationEdit<'a> {
-    pub(crate) path: &'a Path,
-    pub(crate) bytes: &'a [u8],
-    pub(crate) expected: &'a Fingerprint,
-}
-
-impl ConfigurationEdit<'_> {
-    pub(crate) fn changed(&self) -> bool {
-        self.expected != &Fingerprint::for_bytes(self.bytes)
-    }
-
-    fn previous(&self, target: &Target) -> Result<EntryFingerprint, SaveError> {
-        ensure_contained_physical_parent(self.path, target.root()).map_err(save_failure)?;
-        let entry = fingerprint(self.path);
-        let current = match &entry {
-            EntryFingerprint::Missing => Fingerprint::Absent,
-            EntryFingerprint::File(bytes) => Fingerprint::for_bytes(bytes),
-            _ => return Err(SaveError::Stale),
-        };
-        if &current == self.expected {
-            Ok(entry)
-        } else {
-            Err(SaveError::Stale)
-        }
-    }
-
-    fn verify_current(
-        &self,
-        target: &Target,
-        expected: &EntryFingerprint,
-    ) -> Result<(), ApplyFailure> {
-        if !path_unprotected(target, self.path) {
-            return Err(failed(
-                "configuration Git protection changed; review it and retry",
-            ));
-        }
-        ensure_contained_physical_parent(self.path, target.root())?;
-        require_fingerprint(self.path, expected)
-    }
-
-    fn publish(
-        &self,
-        target: &Target,
-        previous: &EntryFingerprint,
-        journal: &mut Journal<'_>,
-    ) -> Result<(), ApplyFailure> {
-        self.verify_current(target, previous)?;
-        if !self.changed() {
-            return Ok(());
-        }
-        journal.publish_configuration(self.path, previous, self.bytes)?;
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| failed("configuration has no parent"))?;
-        PhysicalDirectory::open(parent)
-            .and_then(|directory| directory.sync())
-            .map_err(failed)
-    }
-}
-
-fn save_failure(error: ApplyFailure) -> SaveError {
-    SaveError::Io(std::io::Error::other(describe_failure(error)))
-}
 
 pub(crate) struct TransactionResult {
     pub(crate) apply: ApplyResult,
@@ -90,14 +26,17 @@ pub(crate) struct CliTransaction<'a> {
 }
 
 impl CliTransaction<'_> {
-    pub(crate) fn run(&self) -> Result<TransactionResult, SaveError> {
+    pub(crate) fn run(
+        &self,
+        verify_scope: impl FnOnce() -> Result<(), SaveError>,
+    ) -> Result<TransactionResult, SaveError> {
         self.configuration.previous(self.target)?;
         let mut batch = Batch::new(self.target);
         if let Err(outcome) = self.preflight() {
             batch.outcomes.push(outcome);
         } else {
             let previous = self.configuration.previous(self.target)?;
-            self.apply_batch(&mut batch, &previous);
+            self.apply_batch(&mut batch, &previous, verify_scope);
         }
         Ok(batch.result(|| observe(self.target, self.desired, self.library)))
     }
@@ -132,7 +71,12 @@ impl CliTransaction<'_> {
             .map_err(|error| failed_outcome(item, error))
     }
 
-    fn apply_batch(&self, batch: &mut Batch<'_>, previous: &EntryFingerprint) {
+    fn apply_batch(
+        &self,
+        batch: &mut Batch<'_>,
+        previous: &EntryFingerprint,
+        verify_scope: impl FnOnce() -> Result<(), SaveError>,
+    ) {
         for item in self.prepared.plan.items() {
             if let Err(outcome) = self.perform(item, &mut batch.journal) {
                 batch.outcomes.push(outcome);
@@ -142,7 +86,7 @@ impl CliTransaction<'_> {
                 .outcomes
                 .push(outcome(item, Outcome::Applied, "applied".to_owned()));
         }
-        match self.publish_configuration(previous, &mut batch.journal) {
+        match self.publish_configuration(previous, &mut batch.journal, verify_scope) {
             Ok(()) => batch.committed = true,
             Err(error) => batch.configuration_error = Some(error),
         }
@@ -152,20 +96,16 @@ impl CliTransaction<'_> {
         &self,
         previous: &EntryFingerprint,
         journal: &mut Journal<'_>,
+        verify_scope: impl FnOnce() -> Result<(), SaveError>,
     ) -> Result<(), ApplyFailure> {
         journal.verify()?;
         self.configuration.publish(self.target, previous, journal)?;
-        #[cfg(test)]
-        test_faults::reach_checkpoint(Checkpoint::ConfigurationPublished, self.configuration.path);
         for item in self.prepared.plan.items() {
             item.verify_cli_source()?;
         }
-        journal.verify()?;
-        // A repair can change the filesystem without adding a configuration undo record.
-        if !self.configuration.changed() {
-            self.configuration.verify_current(self.target, previous)?;
-        }
-        Ok(())
+        self.configuration
+            .verify_published(self.target, previous, journal)?;
+        verify_scope().map_err(failed)
     }
 
     fn perform(&self, item: &PlanItem, journal: &mut Journal<'_>) -> Result<(), ApplyOutcome> {

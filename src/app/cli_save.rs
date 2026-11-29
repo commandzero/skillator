@@ -36,9 +36,12 @@ impl<'a> CliSave<'a> {
         scope: Option<&SkillsetScopePlan>,
     ) -> Result<CommandReport, WorkflowError> {
         if let Some(scope) = scope {
-            scope.revalidate()?;
+            scope.revalidate().map_err(save_error)?;
         }
-        let result = self.transaction.run().map_err(save_error)?;
+        let result = self
+            .transaction
+            .run(|| scope.map_or(Ok(()), SkillsetScopePlan::revalidate))
+            .map_err(save_error)?;
         let root = self.transaction.target.root();
         let force = self.transaction.authorization == Authorization::AllGuarded;
         if let Some(scope) = scope
@@ -59,15 +62,11 @@ impl<'a> CliSave<'a> {
         if let Some(scope) = scope {
             scope.complete_report(&mut report);
         }
-        add_recovery_diagnostics(&mut report, result.recovery);
-        report
-            .diagnostics
-            .extend(result.retained.into_iter().map(|path| ReportDiagnostic {
-                code: "transaction_files_retained".to_owned(),
-                severity: "info".to_owned(),
-                message: format!("Previous transaction files retained at {}", path.display()),
-                data: None,
-            }));
+        if !result.recovery.is_empty() {
+            report.status = ReportStatus::NotConverged;
+            report.exit_status = 1;
+        }
+        append_transaction_diagnostics(&mut report.diagnostics, result.recovery, result.retained);
         Ok(report)
     }
 
@@ -134,17 +133,21 @@ impl TargetStatePlanner {
     }
 }
 
-fn add_recovery_diagnostics(report: &mut CommandReport, recovery: Vec<String>) {
-    if !recovery.is_empty() {
-        report.status = ReportStatus::NotConverged;
-        report.exit_status = 1;
-    }
-    report
-        .diagnostics
-        .extend(recovery.into_iter().map(|message| ReportDiagnostic {
-            code: "recovery_required".to_owned(),
-            severity: "error".to_owned(),
-            message,
-            data: None,
-        }));
+pub(super) fn append_transaction_diagnostics(
+    diagnostics: &mut Vec<ReportDiagnostic>,
+    recovery: Vec<String>,
+    retained: Vec<PathBuf>,
+) {
+    diagnostics.extend(recovery.into_iter().map(|message| ReportDiagnostic {
+        code: "recovery_required".to_owned(),
+        severity: "error".to_owned(),
+        message,
+        data: None,
+    }));
+    diagnostics.extend(retained.into_iter().map(|path| ReportDiagnostic {
+        code: "transaction_files_retained".to_owned(),
+        severity: "info".to_owned(),
+        message: format!("Previous transaction files retained at {}", path.display()),
+        data: None,
+    }));
 }

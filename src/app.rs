@@ -38,8 +38,8 @@ use crate::config::{
 use crate::domain::{MaterializationKind, SkillDirectoryKey, SkillKey, SkillPath, SourceKey};
 use crate::library::{LibrarySnapshot, SkillValidity, expand_location, scan_library};
 use crate::reconcile::{
-    Action, ApplyResult, Authorization, Outcome, Plan, PreparedPlan, Safety, TargetBusy,
-    TargetLocks, execute, prepare_transition_with_locks_and_repository_skills,
+    Action, ApplyResult, Authorization, ConfigurationEdit, Outcome, Plan, PreparedPlan, Safety,
+    TargetBusy, TargetLocks, execute, prepare_transition_with_locks_and_repository_skills,
 };
 use crate::target::RepositorySkillExceptions;
 use crate::target::Target;
@@ -286,7 +286,7 @@ fn run_scope_sync(
                 };
                 let result = scope.run(
                     (&mut prepared, authorization),
-                    (target, &library),
+                    (target, &library, None),
                     &mut diagnostics,
                 )?;
                 report_apply(target.root(), &result, force, &mut diagnostics)
@@ -665,15 +665,21 @@ impl TargetStatePlanner {
         Ok(None)
     }
 
-    fn reconcile_saved_configuration(
+    fn reconcile_configuration(
         &mut self,
+        config_path: &Path,
         authorization: Authorization,
     ) -> Result<CommandReport, WorkflowError> {
         let mut diagnostics = std::mem::take(&mut self.diagnostics);
         let result = if let Some(scope) = &self.skillsets {
+            let configuration = ConfigurationEdit {
+                path: config_path,
+                bytes: &self.configuration_bytes,
+                expected: &self.configuration_expected,
+            };
             scope.run(
                 (&mut self.prepared, authorization),
-                (&self.target, &self.library),
+                (&self.target, &self.library, Some(configuration)),
                 &mut diagnostics,
             )?
         } else {
@@ -706,12 +712,9 @@ impl TargetStatePlanner {
         {
             return Ok(report);
         }
-        if let Some(scope) = &self.skillsets {
-            scope.revalidate()?;
-        }
         let configuration_changed =
             self.configuration_expected != Fingerprint::for_bytes(&self.configuration_bytes);
-        if configuration_changed {
+        if configuration_changed && self.skillsets.is_none() {
             validate_target_config_path(&self.target, &config_path, "Repository")?;
             save_bytes(
                 &config_path,
@@ -721,7 +724,7 @@ impl TargetStatePlanner {
             .map_err(save_error)?;
         }
 
-        let mut report = self.reconcile_saved_configuration(authorization)?;
+        let mut report = self.reconcile_configuration(&config_path, authorization)?;
         if configuration_changed {
             report.changes.push(ReportChange {
                 path: LOCAL_TARGET_CONFIG.to_owned(),
@@ -1096,7 +1099,7 @@ fn recognized_skill_directories(root: &Path) -> Vec<crate::config::SkillDirector
 
 fn save_error(error: SaveError) -> WorkflowError {
     match error {
-        SaveError::Stale => WorkflowError::InvalidInput {
+        SaveError::Stale | SaveError::ChangedPlan(_) => WorkflowError::InvalidInput {
             message: error.to_string(),
         },
         _ => fatal(error),
