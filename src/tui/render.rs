@@ -1,4 +1,5 @@
 //! Shared terminal rendering, palettes and read-only inspectors.
+mod skillset_editor;
 
 use super::controls::{overlay_controls, workspace_controls};
 use super::input::chooser_matches;
@@ -111,6 +112,7 @@ fn row_cells(
             Span::styled(if last_child { "  └─ " } else { "  ├─ " }, subdued),
             Span::raw(row.name.clone()),
         ])),
+        RowKind::Skillset => Cell::from(format!("Skillset · {}", row.name)),
         RowKind::Diagnostic => Cell::from(format!("! {}", row.name)),
         RowKind::Location => unreachable!(),
     };
@@ -118,7 +120,11 @@ fn row_cells(
         check,
         Cell::from(mode.to_owned()),
         name,
-        Cell::from(row.description.clone()),
+        Cell::from(if row.via_skillsets.is_empty() {
+            row.description.clone()
+        } else {
+            format!("via {} · {}", row.via_skillsets.join(", "), row.description)
+        }),
         Cell::from(row.action.clone()),
     ]
 }
@@ -548,7 +554,7 @@ pub fn render(frame: &mut Frame<'_>, model: &Model, interactions: &mut Interacti
     if !matches!(&model.overlay, Overlay::None | Overlay::Notice(_)) {
         interactions.clear_targets();
     }
-    render_overlay(frame, model, interactions);
+    render_active_overlay(frame, model, interactions);
 }
 
 fn visible_target(target: Rect, strip: Rect) -> Option<Rect> {
@@ -760,6 +766,19 @@ fn status_line(model: &Model, width: u16) -> Line<'static> {
     ))
 }
 
+pub(super) fn render_active_overlay(
+    frame: &mut Frame<'_>,
+    model: &Model,
+    interactions: &mut InteractionMap,
+) {
+    match &model.overlay {
+        Overlay::SkillsetEditor(editor) => {
+            skillset_editor::render(frame, model, editor, interactions)
+        }
+        _ => render_overlay(frame, model, interactions),
+    }
+}
+
 pub(super) fn render_overlay(
     frame: &mut Frame<'_>,
     model: &Model,
@@ -772,7 +791,7 @@ pub(super) fn render_overlay(
         interactions.clear_targets();
     }
     let (title, body, confirmation) = match &model.overlay {
-        Overlay::None => return,
+        Overlay::None | Overlay::SkillsetEditor(_) => return,
         Overlay::Welcome => (
             "I AM SKILLATOR!".to_owned(),
             "Your Library starts at ./library. Press e to edit this location. After closing this welcome, Ctrl+H/Ctrl+L move between Library, User and Repo.".to_owned(),
@@ -804,6 +823,7 @@ pub(super) fn render_overlay(
         Overlay::DirectoryChooser { input, selected } => {
             return render_directory_chooser(frame, input, *selected, model, interactions);
         }
+
         Overlay::FollowerEditor(input) => {
             return render_input(frame, model, interactions, "Follower name",
                 "SSH alias from ~/.ssh/config · existing credentials and host trust required", input);

@@ -157,6 +157,131 @@ impl Fixture {
 }
 
 #[test]
+fn library_delivery_mirrors_skillsets_and_preserves_local_activations() {
+    let workspace = Fixture::new();
+    let catalog_path = workspace.follower.join(REPLICA).join("skillsets.yaml");
+    workspace.report(&workspace.leader, &["--hosts", "dev"], 0);
+    assert!(!catalog_path.exists());
+    workspace
+        .command(&workspace.leader)
+        .args([
+            "library",
+            "skillset",
+            "create",
+            "development",
+            "--skill",
+            "local/library:demo",
+        ])
+        .assert()
+        .success();
+    workspace.report(&workspace.leader, &["--hosts", "dev", "--check"], 1);
+    assert!(!catalog_path.exists());
+    workspace.report(&workspace.leader, &["--hosts", "dev"], 0);
+    let catalog = fs::read(&catalog_path).unwrap();
+    workspace
+        .command(&workspace.follower)
+        .args(["library", "skillset", "create", "other", "--check"])
+        .assert()
+        .code(3);
+    workspace
+        .command(&workspace.follower)
+        .args(["user", "skillset", "enable", "development"])
+        .assert()
+        .success();
+    let config = workspace.follower.join(".agents/skillator.yaml");
+    let config_bytes = fs::read(&config).unwrap();
+    let link = workspace.follower.join(".agents/skills/demo");
+    assert!(link.is_symlink());
+    let repository_link = activate_follower_repository(&workspace);
+
+    verify_renamed_catalog_pull(
+        &workspace,
+        (&catalog_path, &config, &link),
+        (&catalog, &config_bytes),
+    );
+    assert!(repository_link.is_symlink());
+
+    let current_catalog = fs::read(&catalog_path).unwrap();
+    let leader_catalog = workspace.leader.join(".skillator/skillsets.yaml");
+    let leader_bytes = fs::read(&leader_catalog).unwrap();
+    fs::write(&leader_catalog, "invalid catalog").unwrap();
+    workspace.invalid_local_input(&workspace.leader, &["--hosts", "dev"]);
+    assert_eq!(fs::read(&catalog_path).unwrap(), current_catalog);
+    fs::write(&leader_catalog, leader_bytes).unwrap();
+    workspace
+        .command(&workspace.leader)
+        .args(["library", "skillset", "delete", "engineering"])
+        .assert()
+        .success();
+    workspace.report(&workspace.follower, &[], 0);
+    assert!(!catalog_path.exists());
+    assert_eq!(fs::read(&config).unwrap(), config_bytes);
+    workspace
+        .command(&workspace.follower)
+        .args(["sync", "user"])
+        .assert()
+        .code(1);
+    workspace.assert_exports_cleaned();
+}
+
+fn activate_follower_repository(workspace: &Fixture) -> PathBuf {
+    let repository = workspace.root.path().join("follower repository");
+    fs::create_dir(&repository).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&repository)
+            .status()
+            .unwrap()
+            .success()
+    );
+    workspace
+        .command(&workspace.follower)
+        .current_dir(&repository)
+        // Keep Git's macOS toolchain cache outside the rsync export fixture.
+        .env_remove("TMPDIR")
+        .args(["target", "skillset", "enable", "development"])
+        .assert()
+        .success();
+    let link = repository.join(".agents/skills/demo");
+    assert!(link.is_symlink());
+    link
+}
+
+fn verify_renamed_catalog_pull(
+    workspace: &Fixture,
+    (catalog_path, config, link): (&Path, &Path, &Path),
+    (catalog, config_bytes): (&[u8], &[u8]),
+) {
+    workspace.configure_follower();
+    workspace
+        .command(&workspace.leader)
+        .args([
+            "library",
+            "skillset",
+            "edit",
+            "development",
+            "--name",
+            "engineering",
+            "--remove",
+            "local/library:demo",
+        ])
+        .assert()
+        .success();
+    workspace.report(&workspace.follower, &[], 0);
+    assert_ne!(fs::read(catalog_path).unwrap(), catalog);
+    assert_eq!(fs::read(config).unwrap(), config_bytes);
+    assert!(link.is_symlink());
+    workspace
+        .command(&workspace.follower)
+        .args(["sync", "user"])
+        .assert()
+        .success();
+    assert!(!link.exists());
+    assert_eq!(fs::read(config).unwrap(), config_bytes);
+}
+
+#[test]
 fn delivered_sources_keep_selectors_and_link_on_a_fresh_follower() {
     for pull in [false, true] {
         let fixture = Fixture::new();

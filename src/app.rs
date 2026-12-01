@@ -19,6 +19,12 @@ pub use user_scope::{PreparedUserScopeSave, UserScopeSession, UserScopeWorkflow}
 mod reports;
 use reports::*;
 mod cli_save;
+mod skillset_scope;
+pub(crate) use skillset_scope::inspect_effective_scope;
+use skillset_scope::{ScopeConfiguration, SkillsetScopePlan};
+mod skillset_catalog;
+pub(crate) use skillset_catalog::{CatalogEdit, SkillsetList, SkillsetListEntry, SkillsetWorkflow};
+pub(crate) use skillset_scope::ScopeSkillsetEdit;
 
 #[cfg(test)]
 mod cli_transaction_tests;
@@ -32,9 +38,8 @@ use crate::config::{
 use crate::domain::{MaterializationKind, SkillDirectoryKey, SkillKey, SkillPath, SourceKey};
 use crate::library::{LibrarySnapshot, SkillValidity, expand_location, scan_library};
 use crate::reconcile::{
-    Action, ApplyResult, Authorization, Outcome, Plan, PreparedPlan, Safety, TargetBusy,
-    TargetLocks, execute, prepare_apply, prepare_check, prepare_transition,
-    prepare_transition_with_locks_and_repository_skills,
+    Action, ApplyResult, Authorization, ConfigurationEdit, Outcome, Plan, PreparedPlan, Safety,
+    TargetBusy, TargetLocks, execute, prepare_transition_with_locks_and_repository_skills,
 };
 use crate::target::RepositorySkillExceptions;
 use crate::target::Target;
@@ -175,6 +180,8 @@ pub struct ScopeEnablementReport {
     pub resolution: String,
     pub observed_state: String,
     pub comparison: String,
+    pub individually_selected: bool,
+    pub skillsets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,7 +239,7 @@ impl SyncWorkflow {
                     ),
                 });
             }
-            LoadResult::Valid(loaded) => loaded.value().clone(),
+            LoadResult::Valid(loaded) => loaded,
             LoadResult::Unsupported { version, .. } => {
                 return Err(WorkflowError::InvalidInput {
                     message: format!("unsupported repository configuration version {version}"),
@@ -244,36 +251,79 @@ impl SyncWorkflow {
                 });
             }
         };
-        let (library, mut diagnostics) = load_library_snapshot(paths)?;
-        match mode {
-            SyncMode::Check => {
-                let prepared = prepare_check(&target, &repository, &library)?;
-                Ok(report_check(
-                    target.root(),
-                    prepared.plan(),
-                    &mut diagnostics,
-                ))
-            }
+        run_scope_sync(
+            paths,
+            &target,
+            (repository.value(), repository.fingerprint()),
+            mode,
+        )
+    }
+}
+
+fn run_scope_sync(
+    paths: &AppPaths,
+    target: &Target,
+    (config, expected): (&RepositoryConfig, &Fingerprint),
+    mode: SyncMode,
+) -> Result<CommandReport, WorkflowError> {
+    let (library, mut diagnostics) = load_library_snapshot(paths)?;
+    let locks = TargetLocks::acquire(&[target])?;
+    let config_path = target.root().join(LOCAL_TARGET_CONFIG);
+    validate_target_config_path(target, &config_path, "Scope")?;
+    if source_configuration_changed(&config_path, expected).map_err(fatal)? {
+        return Err(save_error(SaveError::Stale));
+    }
+    if let Some(scope) = SkillsetScopePlan::prepare(paths, target, (config, config), &library) {
+        let mut prepared =
+            scope.reconciliation(target, (&library, &RepositorySkillExceptions::new()), locks)?;
+        let mut report = match mode {
+            SyncMode::Check => report_check(target.root(), prepared.plan(), &mut diagnostics),
             SyncMode::Apply { force } => {
-                let prepared = prepare_apply(&target, &repository, &library)?;
-                let result = execute(
-                    prepared,
-                    if force {
-                        Authorization::AllGuarded
-                    } else {
-                        Authorization::SafeOnly
-                    },
-                    &target,
-                    &repository,
-                    &library,
-                );
-                Ok(report_apply(
-                    target.root(),
-                    &result,
-                    force,
+                let authorization = if force {
+                    Authorization::AllGuarded
+                } else {
+                    Authorization::SafeOnly
+                };
+                let configuration = ScopeConfiguration {
+                    publication: None,
+                    source: Some((&config_path, expected)),
+                };
+                let result = scope.run(
+                    (&mut prepared, authorization),
+                    (target, &library, configuration),
                     &mut diagnostics,
-                ))
+                )?;
+                report_apply(target.root(), &result, force, &mut diagnostics)
             }
+        };
+        scope.complete_report(&mut report);
+        return Ok(report);
+    }
+    let prepared = crate::reconcile::prepare_check_with_locks(target, config, &library, locks)?;
+    match mode {
+        SyncMode::Check => Ok(report_check(
+            target.root(),
+            prepared.plan(),
+            &mut diagnostics,
+        )),
+        SyncMode::Apply { force } => {
+            let result = execute(
+                prepared,
+                if force {
+                    Authorization::AllGuarded
+                } else {
+                    Authorization::SafeOnly
+                },
+                target,
+                config,
+                &library,
+            );
+            Ok(report_apply(
+                target.root(),
+                &result,
+                force,
+                &mut diagnostics,
+            ))
         }
     }
 }
@@ -413,6 +463,7 @@ struct TargetStatePlanner {
     library: LibrarySnapshot,
     prepared: PreparedPlan,
     diagnostics: Vec<ReportDiagnostic>,
+    skillsets: Option<SkillsetScopePlan>,
 }
 
 impl std::fmt::Debug for TargetStatePlanner {
@@ -484,14 +535,19 @@ impl TargetStatePlanner {
             "Repository",
         )?;
         let (library, diagnostics) = load_library_snapshot(paths)?;
-        let prepared = prepare_transition_with_locks_and_repository_skills(
-            &target,
-            &original,
-            &desired,
-            &library,
-            &repository_skills,
-            locks,
-        )?;
+        let skillsets = SkillsetScopePlan::prepare(paths, &target, (&original, &desired), &library);
+        let prepared = if let Some(scope) = &skillsets {
+            scope.reconciliation(&target, (&library, &repository_skills), locks)?
+        } else {
+            prepare_transition_with_locks_and_repository_skills(
+                &target,
+                &original,
+                &desired,
+                &library,
+                &repository_skills,
+                locks,
+            )?
+        };
         Ok(Self {
             target,
             desired,
@@ -501,6 +557,7 @@ impl TargetStatePlanner {
             library,
             prepared,
             diagnostics,
+            skillsets,
         })
     }
 
@@ -525,6 +582,9 @@ impl TargetStatePlanner {
         if !report.changes.is_empty() {
             report.status = ReportStatus::NotConverged;
             report.exit_status = 1;
+        }
+        if let Some(scope) = &self.skillsets {
+            scope.complete_report(&mut report);
         }
         report
     }
@@ -609,20 +669,50 @@ impl TargetStatePlanner {
         Ok(None)
     }
 
+    fn reconcile_configuration(
+        &mut self,
+        (config_path, source): (&Path, Option<(&Path, &Fingerprint)>),
+        authorization: Authorization,
+    ) -> Result<CommandReport, WorkflowError> {
+        let mut diagnostics = std::mem::take(&mut self.diagnostics);
+        let result = if let Some(scope) = &self.skillsets {
+            let edit = ConfigurationEdit {
+                path: config_path,
+                bytes: &self.configuration_bytes,
+                expected: &self.configuration_expected,
+            };
+            let configuration = ScopeConfiguration {
+                publication: Some(edit),
+                source,
+            };
+            scope.run(
+                (&mut self.prepared, authorization),
+                (&self.target, &self.library, configuration),
+                &mut diagnostics,
+            )?
+        } else {
+            crate::reconcile::execute_locked(
+                &mut self.prepared,
+                authorization,
+                (&self.target, &self.desired, &self.library),
+                || Ok(()),
+            )
+        };
+        Ok(report_apply(
+            self.target.root(),
+            &result,
+            authorization == Authorization::AllGuarded,
+            &mut diagnostics,
+        ))
+    }
+
     fn commit_internal(
-        self,
+        mut self,
         authorization: Authorization,
         source: Option<(&Path, &Fingerprint)>,
     ) -> Result<CommandReport, WorkflowError> {
-        if let Some((source_path, source_expected)) = source
-            && source_configuration_changed(source_path, source_expected).map_err(fatal)?
-        {
-            return Ok(configuration_blocked_report(
-                self.target.root(),
-                "worktree_sync",
-                "primary worktree configuration changed while worktree sync was being prepared"
-                    .to_owned(),
-            ));
+        if let Some(report) = check_primary_worktree_source(&self.target, source)? {
+            return Ok(report);
         }
         let config_path = self.target.root().join(LOCAL_TARGET_CONFIG);
 
@@ -633,10 +723,7 @@ impl TargetStatePlanner {
         }
         let configuration_changed =
             self.configuration_expected != Fingerprint::for_bytes(&self.configuration_bytes);
-        if configuration_changed {
-            validate_target_config_path(&self.target, &config_path, "Repository")?;
-        }
-        if configuration_changed {
+        if configuration_changed && self.skillsets.is_none() {
             validate_target_config_path(&self.target, &config_path, "Repository")?;
             save_bytes(
                 &config_path,
@@ -646,20 +733,7 @@ impl TargetStatePlanner {
             .map_err(save_error)?;
         }
 
-        let result = execute(
-            self.prepared,
-            authorization,
-            &self.target,
-            &self.desired,
-            &self.library,
-        );
-        let mut diagnostics = self.diagnostics;
-        let mut report = report_apply(
-            self.target.root(),
-            &result,
-            authorization == Authorization::AllGuarded,
-            &mut diagnostics,
-        );
+        let mut report = self.reconcile_configuration((&config_path, source), authorization)?;
         if configuration_changed {
             report.changes.push(ReportChange {
                 path: LOCAL_TARGET_CONFIG.to_owned(),
@@ -673,11 +747,52 @@ impl TargetStatePlanner {
                 outcome: ReportOutcome::Applied,
             });
         }
+        if let Some(scope) = &self.skillsets {
+            scope.complete_report(&mut report);
+        }
         Ok(report)
     }
 }
 
+fn check_primary_worktree_source(
+    target: &Target,
+    source: Option<(&Path, &Fingerprint)>,
+) -> Result<Option<CommandReport>, WorkflowError> {
+    let Some((path, expected)) = source else {
+        return Ok(None);
+    };
+    let changed = source_configuration_changed(path, expected).map_err(fatal)?;
+    Ok(changed.then(|| {
+        configuration_blocked_report(
+            target.root(),
+            "worktree_sync",
+            "primary worktree configuration changed while worktree sync was being prepared"
+                .to_owned(),
+        )
+    }))
+}
+
 impl TargetWorkflow {
+    pub(crate) fn mutate_skillset(
+        paths: &AppPaths,
+        repository: &Path,
+        edit: ScopeSkillsetEdit<'_>,
+        mode: SyncMode,
+    ) -> Result<CommandReport, WorkflowError> {
+        let session = Self::load(repository)?;
+        let (staged, id) = skillset_scope::set_skillset_selection(paths, &session.config, edit)?;
+        let prepared = Self::prepare_save(paths, &session, staged)?;
+        let mut report = match mode {
+            SyncMode::Check => prepared.check(),
+            SyncMode::Apply { force } if prepared.rejects_apply(force) => {
+                prepared.rejected_apply_report()
+            }
+            SyncMode::Apply { force } => prepared.planner.commit_cli(paths, force)?,
+        };
+        skillset_catalog::describe_selection(&mut report, edit.selector, &id);
+        Ok(report)
+    }
+
     pub fn inspect(
         paths: &AppPaths,
         target_path: impl AsRef<Path>,
@@ -693,10 +808,11 @@ impl TargetWorkflow {
             });
         }
         let (library, diagnostics) = load_library_snapshot(paths)?;
+        let effective = inspect_effective_scope(paths, &session.target, &session.config);
         Ok(scope_enablements_report(
             "target",
-            (&session.target, &session.config),
-            crate::target::observe(&session.target, &session.config, &library),
+            (&session.target, &session.config, &effective),
+            crate::target::observe(&session.target, &effective.config, &library),
             diagnostics,
         ))
     }
@@ -858,7 +974,7 @@ impl TargetWorkflow {
     ) -> Result<CommandReport, WorkflowError> {
         let session = Self::load(target_path)?;
         let staged = stage_enablement(
-            paths,
+            (paths, &session.target),
             &session.config,
             selector,
             EnablementEdit {
@@ -992,7 +1108,7 @@ fn recognized_skill_directories(root: &Path) -> Vec<crate::config::SkillDirector
 
 fn save_error(error: SaveError) -> WorkflowError {
     match error {
-        SaveError::Stale => WorkflowError::InvalidInput {
+        SaveError::Stale | SaveError::ChangedPlan(_) => WorkflowError::InvalidInput {
             message: error.to_string(),
         },
         _ => fatal(error),
@@ -1047,7 +1163,7 @@ impl LibraryWorkflow {
 }
 
 fn configuration_has_index_changes(facts: &crate::git::PathFacts) -> bool {
-    facts.tracked || facts.staged || facts.unmerged
+    facts.blocks_writes()
 }
 
 struct EnablementEdit<'a> {
@@ -1057,7 +1173,7 @@ struct EnablementEdit<'a> {
 }
 
 fn stage_enablement(
-    paths: &AppPaths,
+    (paths, target): (&AppPaths, &Target),
     config: &RepositoryConfig,
     selector: &SkillSelector,
     edit: EnablementEdit<'_>,
@@ -1072,16 +1188,52 @@ fn stage_enablement(
     });
     if let Some(kind) = edit.materialization {
         enablements.push(crate::domain::Enablement::new(
-            directory,
+            directory.clone(),
             selector.key().clone(),
             kind,
         ));
     }
-    config
-        .with_enablements(enablements)
-        .map_err(|issues| WorkflowError::InvalidInput {
-            message: format_issues(&format!("invalid {}", edit.configuration_name), &issues),
-        })
+    let errors = |issues: Vec<crate::config::ConfigIssue>| WorkflowError::InvalidInput {
+        message: format_issues(&format!("invalid {}", edit.configuration_name), &issues),
+    };
+    let staged = config.with_enablements(enablements).map_err(&errors)?;
+    let Some(previous_mode) = direct_mode_to_keep(
+        (paths, target),
+        config,
+        (&directory, selector.key()),
+        edit.materialization,
+    ) else {
+        return Ok(staged);
+    };
+    let mut directories = staged.skill_directories().to_vec();
+    let selected = directories
+        .iter_mut()
+        .find(|item| item.key() == &directory)
+        .expect("selected directory exists");
+    selected.set_skillset_member_mode(selector.key().clone(), Some(previous_mode));
+    staged.with_skill_directories(directories).map_err(errors)
+}
+
+fn direct_mode_to_keep(
+    (paths, target): (&AppPaths, &Target),
+    config: &RepositoryConfig,
+    (directory, skill): (&SkillDirectoryKey, &SkillKey),
+    requested: Option<MaterializationKind>,
+) -> Option<MaterializationKind> {
+    if requested.is_some() {
+        return None;
+    }
+    if !config.has_skillsets() {
+        return None;
+    }
+    let previous = config
+        .enablements()
+        .iter()
+        .find(|entry| entry.directory() == directory && entry.skill() == skill)?;
+    inspect_effective_scope(paths, target, config)
+        .contributors(directory, skill)
+        .next()?;
+    Some(previous.materialization())
 }
 
 fn validate_registered_selector(
@@ -1118,6 +1270,33 @@ fn validate_configuration_parent(target: &Target, scope: &str) -> Result<bool, W
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_sync_refuses_configuration_changed_since_loading() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(home.path().to_owned());
+        let original = RepositoryConfig::user_first_run();
+        let expected =
+            save_repository(&paths.user_config(), &original, &Fingerprint::Absent).unwrap();
+        let session = UserScopeWorkflow::load(&paths).unwrap();
+        let updated = original
+            .with_skill_directories(vec![crate::config::SkillDirectoryConfig::claude_preset()])
+            .unwrap();
+        save_repository(&paths.user_config(), &updated, &expected).unwrap();
+        let report = run_scope_sync(
+            &paths,
+            &session.target,
+            (&session.config, &session.fingerprint),
+            SyncMode::Apply { force: false },
+        );
+        assert!(
+            report
+                .unwrap_err()
+                .to_string()
+                .contains("changed since it was loaded")
+        );
+        assert!(!home.path().join(".agents/skills").exists());
+    }
 
     #[test]
     fn canonical_skill_selector_uses_the_final_colon_boundary() {

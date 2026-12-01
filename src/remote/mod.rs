@@ -10,10 +10,12 @@ mod process;
 mod transport;
 
 use crate::app::{AppPaths, ReportDiagnostic, ReportOutcome};
+use crate::skillsets::{CATALOG_NAME, CatalogSession, read_plain_file};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Write;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use transport::Direction;
@@ -23,6 +25,30 @@ pub(crate) const MARKER_CONTENT: &str = "skillator library rsync replica v1\n";
 pub(super) const EXPORT_PREFIX: &str = "skillator-library-export-";
 pub(super) const REPLICA_RELATIVE: &str = ".skillator/library/replica";
 const REPLICA_DISPLAY: &str = "~/.skillator/library/replica";
+
+pub(crate) fn load_skillset_catalog(home: &Path) -> Result<CatalogSession, String> {
+    let home = home.canonicalize().map_err(|error| error.to_string())?;
+    let host_path = home.join(".skillator/config.yaml");
+    let host_config = read_plain_file(&host_path).map_err(|error| error.to_string())?;
+    let follower = host_config
+        .as_ref()
+        .map(|bytes| {
+            let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+            config::Config::parse(text)
+                .map(|config| config.leader().is_some())
+                .map_err(|error| error.to_string())
+        })
+        .transpose()?;
+    if follower == Some(false) {
+        return CatalogSession::local(&home);
+    }
+    let replica = transport::local_replica(&home, false).map_err(|error| error.to_string())?;
+    if follower == Some(true) || replica.exists {
+        CatalogSession::load(replica.path.join(CATALOG_NAME), true)
+    } else {
+        CatalogSession::local(&home)
+    }
+}
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 

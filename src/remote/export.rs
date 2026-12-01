@@ -2,10 +2,11 @@
 
 use super::{EXPORT_PREFIX, Error, MARKER_CONTENT, MARKER_NAME, Result};
 use crate::app::AppPaths;
-use crate::config::{LoadResult, load_library};
+use crate::config::{LibraryConfig, LoadResult, load_library};
 use crate::domain::SkillPath;
-use crate::library::{SkillValidity, scan_library};
+use crate::library::{LibrarySkill, LibrarySnapshot, LibrarySource, SkillValidity, scan_library};
 use crate::materialization::validate_internal_symlink;
+use crate::skillsets::{CATALOG_NAME, CatalogSession};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::fs::{self, File, FileTimes};
 use std::io;
@@ -50,10 +51,32 @@ pub(super) fn prepare(paths: &AppPaths) -> Result<TempDir> {
         }
     };
     let snapshot = scan_library(config, &config_path, paths.home(), paths.environment());
+    validate_inventory(&snapshot)?;
+    let exclusions = export_exclusions(&snapshot, config)?;
+    let skills = collect_skills(&snapshot)?;
+    let catalog = leader_catalog(paths)?;
+    let export = Builder::new()
+        .prefix(EXPORT_PREFIX)
+        .tempdir()
+        .map_err(|error| Error::input(format!("cannot create temporary leader export: {error}")))?;
+    finish_export(export, &skills, &exclusions, catalog.as_deref())
+}
+
+fn leader_catalog(paths: &AppPaths) -> Result<Option<String>> {
+    let catalog = CatalogSession::local(paths.home())
+        .map_err(Error::input)?
+        .catalog;
+    if catalog.sets().next().is_none() {
+        return Ok(None);
+    }
+    catalog.render().map(Some).map_err(Error::input)
+}
+
+fn validate_inventory(snapshot: &LibrarySnapshot) -> Result<()> {
     if let Some(diagnostic) = snapshot
         .diagnostics()
         .iter()
-        .find(|diagnostic| diagnostic.code != "overlapping_locations_allowed")
+        .find(|item| item.code != "overlapping_locations_allowed")
     {
         return Err(Error::input(format!(
             "leader library discovery incomplete ({}): {}{}",
@@ -66,103 +89,122 @@ pub(super) fn prepare(paths: &AppPaths) -> Result<TempDir> {
                 .unwrap_or_default()
         )));
     }
-    for location in snapshot.locations() {
-        if !location.available() {
-            return Err(Error::input(format!(
-                "leader library location `{}` is unavailable; restore it before syncing",
-                location.expression()
-            )));
-        }
+    if let Some(location) = snapshot
+        .locations()
+        .iter()
+        .find(|location| !location.available())
+    {
+        return Err(Error::input(format!(
+            "leader library location `{}` is unavailable; restore it before syncing",
+            location.expression()
+        )));
     }
-    let mut exclusions = Vec::with_capacity(config.locations().len());
-    for (location, configured) in snapshot.locations().iter().zip(config.locations()) {
-        let root = location.resolved().ok_or_else(|| {
-            Error::input(format!(
-                "leader library location `{}` has no available source folder",
-                location.expression()
-            ))
-        })?;
-        let mut builder = GitignoreBuilder::new(root);
-        for pattern in configured.exclusions() {
-            builder
-                .add_line(None, pattern)
-                .map_err(|error| Error::input(format!("invalid exclusion `{pattern}`: {error}")))?;
-        }
-        exclusions.push(builder.build().map_err(Error::input_display)?);
-    }
+    Ok(())
+}
 
-    // Check the entire discovered inventory before publishing even a temporary export.
-    // Path::starts_with compares components, not textual prefixes (a/b != a/bb).
-    let mut skills = Vec::<SkillExport<'_>>::new();
+fn export_exclusions(snapshot: &LibrarySnapshot, config: &LibraryConfig) -> Result<Vec<Gitignore>> {
+    snapshot
+        .locations()
+        .iter()
+        .zip(config.locations())
+        .map(|(location, configured)| {
+            let root = location.resolved().ok_or_else(|| {
+                Error::input(format!(
+                    "leader library location `{}` has no available source folder",
+                    location.expression()
+                ))
+            })?;
+            let mut builder = GitignoreBuilder::new(root);
+            for pattern in configured.exclusions() {
+                builder.add_line(None, pattern).map_err(|error| {
+                    Error::input(format!("invalid exclusion `{pattern}`: {error}"))
+                })?;
+            }
+            builder.build().map_err(Error::input_display)
+        })
+        .collect()
+}
+
+fn collect_skills(snapshot: &LibrarySnapshot) -> Result<Vec<SkillExport<'_>>> {
+    let mut skills: Vec<SkillExport<'_>> = Vec::new();
     for source in snapshot.sources() {
-        if !source.available() || source.key_collision() || source.root().is_none() {
-            return Err(Error::input(format!(
-                "leader library source `{}` is unavailable or has a source-key collision; resolve its configured locations before syncing",
-                source.key()
-            )));
-        }
+        validate_export_source(source)?;
         for skill in source.skills() {
-            if !skill.available() || skill.validity() != SkillValidity::Valid {
-                return Err(Error::input(format!(
-                    "invalid leader skill `{}/{}`: {}",
-                    source.key(),
-                    skill.path(),
-                    skill.diagnostics().join("; ")
-                )));
-            }
-            let relative = SkillPath::parse(skill.path()).map_err(|error| {
-                Error::input(format!(
-                    "unsupported leader skill path `{}`: {error}",
-                    skill.path()
-                ))
-            })?;
-            let root = skill.absolute_path().ok_or_else(|| {
-                Error::input(format!(
-                    "cannot inspect leader skill `{}/{}`",
-                    source.key(),
-                    skill.path()
-                ))
-            })?;
-            let mut destination = PathBuf::from(source.key().as_str()).join("_skills");
-            if relative.as_str() != "." {
-                destination.push(relative.as_str());
-            }
-            if skills.iter().any(|existing| {
-                destination.starts_with(&existing.destination)
-                    || existing.destination.starts_with(&destination)
-            }) {
-                return Err(Error::input(format!(
-                    "overlapping leader skill exports at `{}`; remove nested or duplicate skill roots",
-                    destination.display()
-                )));
-            }
-            let mut location_relative = PathBuf::new();
-            if source.relative_path() != "." {
-                location_relative.push(source.relative_path());
-            }
-            if relative.as_str() != "." {
-                location_relative.push(relative.as_str());
-            }
-            skills.push(SkillExport {
-                source: root,
-                destination,
-                location_relative,
-                location_index: source.location_index(),
-            });
+            let entry = export_skill(source, skill)?;
+            validate_export_path(&skills, &entry.destination)?;
+            skills.push(entry);
         }
     }
+    Ok(skills)
+}
 
-    let export = Builder::new()
-        .prefix(EXPORT_PREFIX)
-        .tempdir()
-        .map_err(|error| Error::input(format!("cannot create temporary leader export: {error}")))?;
-    finish_export(export, &skills, &exclusions)
+fn validate_export_source(source: &LibrarySource) -> Result<()> {
+    if !source.available() || source.key_collision() || source.root().is_none() {
+        return Err(Error::input(format!(
+            "leader library source `{}` is unavailable or has a source-key collision; resolve its configured locations before syncing",
+            source.key()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_export_path(skills: &[SkillExport<'_>], destination: &Path) -> Result<()> {
+    if skills.iter().any(|existing| {
+        destination.starts_with(&existing.destination)
+            || existing.destination.starts_with(destination)
+    }) {
+        return Err(Error::input(format!(
+            "overlapping leader skill exports at `{}`; remove nested or duplicate skill roots",
+            destination.display()
+        )));
+    }
+    Ok(())
+}
+
+fn export_skill<'a>(source: &LibrarySource, skill: &'a LibrarySkill) -> Result<SkillExport<'a>> {
+    if !skill.available() || skill.validity() != SkillValidity::Valid {
+        return Err(Error::input(format!(
+            "invalid leader skill `{}/{}`: {}",
+            source.key(),
+            skill.path(),
+            skill.diagnostics().join("; ")
+        )));
+    }
+    let relative = SkillPath::parse(skill.path()).map_err(|error| {
+        Error::input(format!(
+            "unsupported leader skill path `{}`: {error}",
+            skill.path()
+        ))
+    })?;
+    let root = skill.absolute_path().ok_or_else(|| {
+        Error::input(format!(
+            "cannot inspect leader skill `{}/{}`",
+            source.key(),
+            skill.path()
+        ))
+    })?;
+    let mut destination = PathBuf::from(source.key().as_str()).join("_skills");
+    let mut location_relative = PathBuf::new();
+    if source.relative_path() != "." {
+        location_relative.push(source.relative_path());
+    }
+    if relative.as_str() != "." {
+        destination.push(relative.as_str());
+        location_relative.push(relative.as_str());
+    }
+    Ok(SkillExport {
+        source: root,
+        destination,
+        location_relative,
+        location_index: source.location_index(),
+    })
 }
 
 fn finish_export(
     export: TempDir,
     skills: &[SkillExport<'_>],
     exclusions: &[Gitignore],
+    catalog: Option<&str>,
 ) -> Result<TempDir> {
     let result = (|| {
         // Both the generated spelling and the physical path must survive transport
@@ -194,6 +236,10 @@ fn finish_export(
         }
         fs::write(export.path().join(MARKER_NAME), MARKER_CONTENT)
             .map_err(|error| io_error(&export.path().join(MARKER_NAME), error))?;
+        if let Some(catalog) = catalog {
+            let path = export.path().join(CATALOG_NAME);
+            fs::write(&path, catalog).map_err(|error| io_error(&path, error))?;
+        }
         Ok(())
     })();
     if let Err(error) = result {
@@ -802,7 +848,7 @@ mod tests {
             let path = export.path().to_owned();
             assert!(path.canonicalize().unwrap().to_str().is_none());
             assert_eq!(path.to_str().is_some(), parent == &alias);
-            let error = finish_export(export, &skills, &exclusions).unwrap_err();
+            let error = finish_export(export, &skills, &exclusions, None).unwrap_err();
             assert_eq!(error.code, 3);
             assert!(error.to_string().contains("cannot be represented"));
             assert!(
