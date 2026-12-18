@@ -14,7 +14,7 @@ A Target SHALL be selected from one existing directory within a Git worktree. Sk
 - **WHEN** the user supplies a directory outside a Git worktree
 - **THEN** Skillator reports invalid Target input and performs no writes
 ### Requirement: Repository Configuration has one version 1 schema
-Each Git worktree SHALL keep its clone-local Target desired state in `.agents/skillator.yaml`. The document SHALL use numeric `version: 1` followed by zero or more top-level Skill Directory mappings keyed by Skill Directory Key. Each directory mapping SHALL contain required `path`, optional `label`, and `skills`. `skills` SHALL map the materialized Skill name to an entry with required `source`, optional Source-relative `path`, and optional `type` equal to `linked` or `copied`. Omitted `path` defaults to the Skill mapping key; omitted `type` defaults to `linked`. Presence of a Skill entry SHALL mean enabled; no `enabled` field exists in version 1.
+Each Git worktree SHALL keep its clone-local Target desired state in `.agents/skillator.yaml`. The document SHALL use numeric `version: 1` followed by zero or more top-level Skill Directory mappings keyed by Skill Directory Key. Each directory mapping SHALL contain required `path`, optional `label`, and `skills`. `skills` SHALL map the materialized Skill name to an entry with required `source`, optional Source-relative `path`, and optional `type` equal to `linked` or `copied`. Omitted `path` defaults to the Skill mapping key and omitted `type` defaults to `linked`. Presence of a Skill entry SHALL mean individually selected. No `enabled` field exists in version 1. A directory mapping SHALL accept the optional Skillset selection and mode fields defined below.
 
 The configuration is local to the checkout and MUST NOT be tracked by Git. The generated `.agents/.gitignore` SHALL ignore both `skillator.yaml` and itself. Skillator MUST NOT edit the repository root `.gitignore` or change the Git index. If the local configuration is already tracked, Skillator SHALL preserve its contents, block configuration writes, and report the exact `git rm --cached -- .agents/skillator.yaml` remediation.
 
@@ -31,8 +31,8 @@ The configuration is local to the checkout and MUST NOT be tracked by Git. The g
 - **THEN** `.agents/.gitignore` leaves the local configuration untracked and available only in that checkout while the root `.gitignore` remains unchanged
 
 #### Scenario: Legacy tracked configuration
-- **WHEN** `.agents/skillator.yaml` is already tracked
-- **THEN** Skillator preserves the file, performs no configuration write, and reports the required index-only removal command
+- **WHEN** `.agents/skillator.yaml` is already tracked by Git
+- **THEN** Skillator preserves it and reports the required index-only remediation command without saving configuration
 ### Requirement: Repository Configuration validation is strict
 The Repository Configuration SHALL reject unknown fields, missing required fields, nulls, incorrect types, unsupported enum values, duplicate YAML mapping keys, anchors, aliases, tags, merge keys, and multiple YAML documents. Validation SHALL collect every independently detectable problem with stable field paths and line and column when available. Invalid configuration SHALL yield no trusted desired state and MUST prevent configuration and reconciliation writes.
 
@@ -114,7 +114,7 @@ The MVP SHALL read and write only numeric `version: 1`. Any other version SHALL 
 - **WHEN** initialization finds `.agents/skillator.yaml` already tracked by Git
 - **THEN** Skillator preserves it and reports the existing index-only remediation command
 ### Requirement: Individual Target Enablements can be edited without the TUI
-`skillator target link <selector> [repository]` and `skillator target copy <selector> [repository]` SHALL add or update one Enablement in a selected Skill Directory and request the named Materialization. `skillator target remove <selector> [repository]` SHALL remove the matching Enablement and reconcile only the Materialization managed by that declaration. `--directory <key>` SHALL select a configured Skill Directory. When omitted, Skillator SHALL use `agents` if present, otherwise the sole configured Skill Directory, and SHALL reject an ambiguous choice.
+`skillator target link <selector> [repository]` and `skillator target copy <selector> [repository]` SHALL add or update one Enablement in a selected Skill Directory and request the named Materialization. `skillator target remove <selector> [repository]` SHALL remove the matching individual selection. The managed Materialization remains enabled while any selected Skillset contributes the same Skill. `--directory <key>` SHALL select a configured Skill Directory. When omitted, Skillator SHALL use `agents` if present, otherwise the sole configured Skill Directory, and SHALL reject an ambiguous choice.
 
 #### Scenario: Link a Skill in the default directory
 - **WHEN** the Target has an `agents` Skill Directory and the user links a valid canonical Skill selector without `--directory`
@@ -132,7 +132,7 @@ The MVP SHALL read and write only numeric `version: 1`. Any other version SHALL 
 - **WHEN** removal would delete a Diverged Copy and the user did not authorize Guarded Changes
 - **THEN** Skillator preserves the Enablement and copy and reports that force is required
 ### Requirement: Target Enablements can be inspected without the TUI
-`skillator target list [repository]` SHALL list saved Repository Enablements for the selected Target, defaulting the repository to `.`. Results SHALL be grouped by Skill Directory and include its key and path, the canonical Source Key and Skill path, materialized name, requested `linked` or `copied` mode, current resolution state, and observed Materialization state or diagnostics. The command SHALL list only Repository Enablements from Repository Configuration; it SHALL NOT mix in inherited User Scope Skills or repository-owned physical Skills.
+`skillator target list [repository]` SHALL list effective Repository Enablements for the selected Target, defaulting the repository to `.`. Results SHALL be grouped by Skill Directory and include its key and path, the canonical Source Key and Skill path, materialized name, requested `linked` or `copied` mode, current resolution state, and observed Materialization state or diagnostics. The command SHALL list only Enablements contributed by Repository Configuration, including enabled Skillsets; it SHALL NOT mix in inherited User Scope Skills or repository-owned physical Skills.
 
 #### Scenario: List a configured Target
 - **WHEN** a Target has saved Enablements across one or more Skill Directories
@@ -141,3 +141,25 @@ The MVP SHALL read and write only numeric `version: 1`. Any other version SHALL 
 #### Scenario: List unresolved Target state
 - **WHEN** a saved Target Enablement no longer resolves through the Library
 - **THEN** Skillator includes the declaration and reports it as unresolved
+
+### Requirement: Skillset selection is saved by identifier in each Skill Directory
+User Scope and Repository Configuration SHALL save selected Skillset identifiers in optional `skillsets` fields on their Skill Directory mappings. Identifiers SHALL be unique within each directory. Skillset references SHALL remain valid if their definitions are unavailable. Canonical output SHALL order identifiers deterministically and omit empty fields. Derived membership SHALL stay outside `skills`.
+
+#### Scenario: Load an existing configuration
+- **WHEN** a User or Repo configuration has no `skillsets` fields
+- **THEN** its existing Skill entries load as individual selections with their original modes and no active Skillsets
+
+#### Scenario: Enable one definition in multiple directories
+- **WHEN** a user enables `development` in two Skill Directories and saves
+- **THEN** both directory mappings reference its identifier and the other directories retain their selections
+
+### Requirement: Skillset members use a directory-level mode
+Skillator SHALL default group-only Enablements to Linked. The optional `skill_modes` field SHALL store per-directory mode choices for Skill Keys without an individual selection. Skillator SHALL preserve the mode when a Skill's individual selection changes and its Skillset contribution remains. The canonical representation SHALL have at most one mode choice for each Skill Key per directory.
+
+#### Scenario: Save a group-only Skill as a copy
+- **WHEN** a user changes a group-only Skill to Copied and saves
+- **THEN** it reloads as Copied in that directory without gaining an individual selection
+
+#### Scenario: Retain the mode after removing the individual selection
+- **WHEN** a Copied Skill is selected individually and through a Skillset and the individual selection is removed
+- **THEN** the saved mode remains Copied with the Skillset as the remaining contribution

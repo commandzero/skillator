@@ -205,6 +205,7 @@ pub(crate) struct ReplicaInventory {
     pub path: String,
     pub skills: Vec<ReplicaSkill>,
     pub warning: Option<String>,
+    pub(crate) catalog: crate::skillsets::Catalog,
 }
 
 // Only the known PR38 replica is read. The script uses POSIX shell, find, cmp,
@@ -229,6 +230,15 @@ fi
 linked=$(find "$root" \( -type f -o -type l \) -links +1 -print) || {{ echo 'cannot inspect replica hard links' >&2; exit 1; }}
 if [ -n "$linked" ]; then echo 'replica contains a multiply linked file or symbolic link' >&2; exit 1; fi
 printf '%s\000' "$root"
+catalog=$root/skillsets.yaml
+if [ -L "$catalog" ]; then echo 'replica Skillset catalog is a symbolic link' >&2; exit 1; fi
+if [ -e "$catalog" ]; then
+  [ -f "$catalog" ] || {{ echo 'replica Skillset catalog is not a regular file' >&2; exit 1; }}
+  size=$(wc -c < "$catalog") || exit 1
+  if [ "$size" -gt 262144 ]; then echo 'replica Skillset catalog exceeds the inspection size limit' >&2; exit 1; fi
+  printf 'skillsets.yaml\000%s\000' "$size"
+  cat "$catalog" || exit 1
+fi
 find "$root" -name SKILL.md ! -type d -exec sh -c '
   set -eu
   root=$1; shift
@@ -314,7 +324,10 @@ fn take_field<'a>(bytes: &mut &'a [u8]) -> Result<&'a str, String> {
     Ok(field)
 }
 
-fn decode_inventory(output: &[u8], warning: Option<String>) -> Result<ReplicaInventory, String> {
+fn decode_inventory(
+    output: &[u8],
+    mut warning: Option<String>,
+) -> Result<ReplicaInventory, String> {
     let mut remaining = output;
     let path = take_field(&mut remaining)?.to_owned();
     let root = Path::new(&path);
@@ -331,47 +344,30 @@ fn decode_inventory(output: &[u8], warning: Option<String>) -> Result<ReplicaInv
         return Err("receiver returned an unsafe replica path".to_owned());
     }
     let mut skills = Vec::new();
+    let mut catalog = None;
     while !remaining.is_empty() {
         let relative = take_field(&mut remaining)?;
-        let (source_key, path) = relative
-            .split_once("/_skills/")
-            .ok_or("invalid replica skill layout")?;
-        SourceKey::parse(source_key).map_err(|_| "invalid replica source key")?;
-        let skill_path = if path == "SKILL.md" {
-            "."
-        } else {
-            path.strip_suffix("/SKILL.md")
-                .ok_or("invalid replica skill document path")?
-        };
-        SkillPath::parse(skill_path).map_err(|_| "invalid replica skill path")?;
-        let size = take_field(&mut remaining)?
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| "invalid replica document length")?;
-        if size > 262144 || size > remaining.len() {
-            return Err("invalid replica document length".to_owned());
+        if relative == crate::skillsets::CATALOG_NAME {
+            if catalog.is_some() {
+                return Err("replica returned more than one Skillset catalog".to_owned());
+            }
+            let bytes = take_document(&mut remaining)?;
+            catalog = Some(
+                crate::skillsets::Catalog::parse(bytes).unwrap_or_else(|error| {
+                    let diagnostic = format!(
+                        "Replica Skillset catalog unavailable: {}",
+                        process::sanitized(error.as_bytes())
+                    );
+                    warning = Some(warning.take().map_or_else(
+                        || diagnostic.clone(),
+                        |warning| format!("{warning}\n{diagnostic}"),
+                    ));
+                    Default::default()
+                }),
+            );
+            continue;
         }
-        let document_bytes = &remaining[..size];
-        remaining = &remaining[size..];
-        let (description, diagnostic, warnings) = metadata(document_bytes, skill_path);
-        let document = String::from_utf8_lossy(document_bytes)
-            .chars()
-            .map(|character| {
-                if character.is_control() && character != '\n' && character != '\t' {
-                    ' '
-                } else {
-                    character
-                }
-            })
-            .collect::<String>();
-        skills.push(ReplicaSkill {
-            source_key: source_key.to_owned(),
-            skill_path: skill_path.to_owned(),
-            description,
-            document,
-            diagnostic,
-            warnings,
-        });
+        skills.push(decode_skill(relative, &mut remaining)?);
     }
     skills.sort_by(|left, right| {
         (&left.source_key, &left.skill_path).cmp(&(&right.source_key, &right.skill_path))
@@ -380,7 +376,55 @@ fn decode_inventory(output: &[u8], warning: Option<String>) -> Result<ReplicaInv
         path,
         skills,
         warning,
+        catalog: catalog.unwrap_or_default(),
     })
+}
+
+fn decode_skill(relative: &str, remaining: &mut &[u8]) -> Result<ReplicaSkill, String> {
+    let (source_key, path) = relative
+        .split_once("/_skills/")
+        .ok_or("invalid replica skill layout")?;
+    SourceKey::parse(source_key).map_err(|_| "invalid replica source key")?;
+    let skill_path = if path == "SKILL.md" {
+        "."
+    } else {
+        path.strip_suffix("/SKILL.md")
+            .ok_or("invalid replica skill document path")?
+    };
+    SkillPath::parse(skill_path).map_err(|_| "invalid replica skill path")?;
+    let document_bytes = take_document(remaining)?;
+    let (description, diagnostic, warnings) = metadata(document_bytes, skill_path);
+    let document = String::from_utf8_lossy(document_bytes)
+        .chars()
+        .map(|character| {
+            if character.is_control() && character != '\n' && character != '\t' {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    Ok(ReplicaSkill {
+        source_key: source_key.to_owned(),
+        skill_path: skill_path.to_owned(),
+        description,
+        document,
+        diagnostic,
+        warnings,
+    })
+}
+
+fn take_document<'a>(remaining: &mut &'a [u8]) -> Result<&'a [u8], String> {
+    let size = take_field(remaining)?
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| "invalid replica document length")?;
+    if size > 262144 || size > remaining.len() {
+        return Err("invalid replica document length".to_owned());
+    }
+    let (document, rest) = remaining.split_at(size);
+    *remaining = rest;
+    Ok(document)
 }
 
 fn metadata(bytes: &[u8], path: &str) -> (String, Option<String>, Vec<String>) {

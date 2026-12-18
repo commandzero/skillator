@@ -1,4 +1,8 @@
 //! User-owned directory loading and tab construction.
+
+#[cfg(test)]
+mod tests;
+
 use super::invalid;
 use super::model::{Row, TargetTabScope};
 use super::target::{self, TargetTab};
@@ -27,20 +31,39 @@ pub(super) fn load_user_for_tui(
     }
 }
 
-pub(super) fn user_enabled_skills(config: &RepositoryConfig) -> BTreeSet<SkillKey> {
-    config
+pub(super) fn user_enabled_skills(session: &UserScopeSession) -> BTreeSet<SkillKey> {
+    let mut skills = session
+        .config
         .enablements()
         .iter()
         .map(|enablement| enablement.skill().clone())
-        .collect()
+        .collect::<BTreeSet<_>>();
+    if session.config.has_skillsets()
+        && let Ok(state) = crate::skillsets::StateSession::load(&session.target)
+    {
+        // Inheritance follows the membership recorded at User Save or sync.
+        let selected = crate::skillsets::resolve_scope(
+            &session.config,
+            &crate::skillsets::Catalog::default(),
+            &state.state.memberships,
+        );
+        skills.extend(
+            selected
+                .memberships
+                .into_iter()
+                .flat_map(|membership| membership.members),
+        );
+    }
+    skills
 }
 
 pub(super) fn tabs(
     session: &UserScopeSession,
+    effective: &RepositoryConfig,
     library: &LibrarySnapshot,
     library_config: &LibraryConfig,
 ) -> Vec<TargetTab> {
-    let observed = observe(&session.target, &session.config, library);
+    let observed = observe(&session.target, effective, library);
     session
         .config
         .skill_directories()

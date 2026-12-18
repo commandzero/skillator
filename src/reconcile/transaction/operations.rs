@@ -1,7 +1,7 @@
 //! CLI plan preconditions and reversible execution.
 use super::journal::Stage;
 use super::*;
-use crate::reconcile::execution::MaterializationStage;
+use crate::reconcile::execution::{MaterializationStage, require_removal_identity};
 
 impl PlanItem {
     pub(super) fn verify_cli_source(&self) -> Result<(), ApplyFailure> {
@@ -22,9 +22,15 @@ impl PlanItem {
         let path = &self.path;
         ensure_contained_physical_parent(path, target.root())?;
         match &self.operation {
-            Operation::WriteFile { expected, .. }
-            | Operation::Remove { expected }
-            | Operation::DiscardArtifact { expected } => require_fingerprint(path, expected),
+            Operation::WriteFile { expected, .. } | Operation::DiscardArtifact { expected } => {
+                require_fingerprint(path, expected)
+            }
+            Operation::Remove {
+                expected, identity, ..
+            } => {
+                require_removal_identity(path, *identity)?;
+                require_fingerprint(path, expected)
+            }
             Operation::CreateDirectory => require_fingerprint(path, &EntryFingerprint::Missing),
             Operation::Materialize { expected, .. } => {
                 require_fingerprint(path, expected)?;
@@ -68,9 +74,10 @@ impl PlanItem {
                 };
                 journal.publish(path, expected, stage)
             }
-            Operation::Remove { expected } | Operation::DiscardArtifact { expected } => {
-                journal.displace(path, expected)
-            }
+            Operation::Remove {
+                expected, identity, ..
+            } => journal.displace(path, expected, *identity),
+            Operation::DiscardArtifact { expected } => journal.displace(path, expected, None),
             Operation::Recover {
                 artifact,
                 artifact_expected,
@@ -89,6 +96,7 @@ impl PlanItem {
                     &EntryFingerprint::Directory(TreeSnapshot {
                         entries: Default::default(),
                     }),
+                    None,
                 )
             }
             Operation::None => Err(failed(&self.reason)),

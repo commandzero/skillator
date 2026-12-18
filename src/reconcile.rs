@@ -8,16 +8,19 @@ use recovery::{plan_recovery, target_path_facts};
 mod artifacts;
 use artifacts::{BackupArtifact, ContainerIdentity, unique_artifact};
 mod execution;
+pub(crate) use execution::execute_locked;
 #[cfg(test)]
 use execution::publish_with_faults;
 use execution::{apply_operation_with, ensure_contained_physical_parent};
 mod planning;
+mod skillset_plan;
 #[cfg(test)]
 use planning::classify_materialization;
+pub(crate) use skillset_plan::SkillsetRemoval;
 
 use crate::config::RepositoryConfig;
 use crate::domain::MaterializationKind;
-use crate::fs_safety::rename_noreplace;
+use crate::fs_safety::{EntryIdentity, rename_noreplace};
 use crate::git::PathFacts;
 use crate::library::LibrarySnapshot;
 use crate::materialization::{EntryFingerprint, TreeSnapshot, copy_tree, fingerprint};
@@ -69,6 +72,8 @@ enum Operation {
     },
     Remove {
         expected: EntryFingerprint,
+        identity: Option<EntryIdentity>,
+        skillset_state: Option<PathBuf>,
     },
     Recover {
         artifact: PathBuf,
@@ -133,6 +138,7 @@ impl Plan {
 }
 
 pub use planning::plan;
+pub(crate) type DeferredSkills = planning::DeferredSkills;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Authorization {
@@ -260,49 +266,41 @@ pub fn prepare_transition_with_locks_and_repository_skills(
     repository_skills: &RepositorySkillExceptions,
     locks: TargetLocks,
 ) -> Result<PreparedPlan, TargetBusy> {
+    prepare_transition_with_options(
+        target,
+        (original, staged),
+        ReconcileOptions {
+            library,
+            repository_skills,
+            deferred: &DeferredSkills::new(),
+        },
+        locks,
+    )
+}
+
+pub(crate) struct ReconcileOptions<'a> {
+    pub(crate) library: &'a LibrarySnapshot,
+    pub(crate) repository_skills: &'a RepositorySkillExceptions,
+    pub(crate) deferred: &'a DeferredSkills,
+}
+
+pub(crate) fn prepare_transition_with_options(
+    target: &Target,
+    (original, staged): (&RepositoryConfig, &RepositoryConfig),
+    options: ReconcileOptions<'_>,
+    locks: TargetLocks,
+) -> Result<PreparedPlan, TargetBusy> {
+    let ReconcileOptions {
+        library,
+        repository_skills,
+        deferred,
+    } = options;
     let original_observed = observe(target, original, library);
     let staged_observed =
         observe_with_repository_skills(target, staged, library, repository_skills);
-    let mut plan = plan(staged, library, &staged_observed);
-    let disabled = original_observed
-        .enablements()
-        .filter(|entry| {
-            !staged.enablements().iter().any(|enablement| {
-                enablement.directory() == entry.enablement().directory()
-                    && enablement.skill() == entry.enablement().skill()
-            })
-        })
-        .filter_map(|entry| entry.path().map(|path| (entry, path.to_owned())))
-        .collect::<Vec<_>>();
-    for (entry, path) in disabled {
-        let safety = if entry.tracked() || entry.fingerprint() == &EntryFingerprint::Uninspectable {
-            Safety::Blocked
-        } else if entry.comparison() == Comparison::InSync {
-            Safety::Safe
-        } else {
-            Safety::Guarded
-        };
-        plan.items.push(PlanItem {
-            path,
-            action: Action::RemoveUnmanaged,
-            safety,
-            reason: if safety == Safety::Safe {
-                "Remove the disabled skill's unchanged link or copy".to_owned()
-            } else if entry.tracked() {
-                "Git tracks this disabled skill; Skillator cannot remove it".to_owned()
-            } else {
-                "This disabled skill has changed; saving will remove its existing link or copy"
-                    .to_owned()
-            },
-            operation: if safety == Safety::Blocked {
-                Operation::None
-            } else {
-                Operation::Remove {
-                    expected: entry.fingerprint().clone(),
-                }
-            },
-        });
-    }
+    let mut plan = planning::plan_with_deferred(library, &staged_observed, deferred);
+    plan.items
+        .extend(planning::disabled_entries(staged, &original_observed));
     plan.items.sort_by_key(|item| {
         let order = match item.action {
             Action::Recover => 0,
@@ -345,7 +343,7 @@ fn capture_git_facts(
 ) -> std::collections::BTreeMap<PathBuf, Result<PathFacts, String>> {
     plan.items
         .iter()
-        .flat_map(|item| mutation_paths(item).into_iter().flatten())
+        .flat_map(|item| git_protected_paths(item).into_iter().flatten())
         .map(|path| {
             let facts = target_path_facts(target, path);
             (path.to_owned(), facts)
@@ -353,11 +351,12 @@ fn capture_git_facts(
         .collect()
 }
 
-fn mutation_paths(item: &PlanItem) -> [Option<&Path>; 2] {
+fn git_protected_paths(item: &PlanItem) -> [Option<&Path>; 2] {
     [
         Some(item.path.as_path()),
         match &item.operation {
             Operation::Recover { destination, .. } => Some(destination.as_path()),
+            Operation::Remove { skillset_state, .. } => skillset_state.as_deref(),
             _ => None,
         },
     ]
@@ -417,60 +416,12 @@ pub fn execute(
     config: &RepositoryConfig,
     library: &LibrarySnapshot,
 ) -> ApplyResult {
-    let mut outcomes = Vec::new();
-    let items = std::mem::take(&mut prepared.plan.items);
-    let expected_git = std::mem::take(&mut prepared.git_facts);
-    for item in items {
-        if item.safety == Safety::Blocked {
-            outcomes.push(outcome(&item, Outcome::Blocked, item.reason.clone()));
-            continue;
-        }
-        if item.safety == Safety::Guarded && authorization == Authorization::SafeOnly {
-            outcomes.push(outcome(
-                &item,
-                Outcome::NotAuthorized,
-                "This change needs confirmation; review the path before using --force".to_owned(),
-            ));
-            continue;
-        }
-        let git_matches = mutation_paths(&item).into_iter().flatten().all(|path| {
-            expected_git.get(path).is_some_and(|expected| {
-                expected.as_ref().is_ok_and(|expected| {
-                    target_path_facts(target, path)
-                        .ok()
-                        .is_some_and(|current| git_protection_matches(expected, &current))
-                })
-            })
-        });
-        if !git_matches {
-            outcomes.push(outcome(
-                &item,
-                Outcome::Blocked,
-                "Git status changed or could not be checked; review the changes and retry"
-                    .to_owned(),
-            ));
-            continue;
-        }
-        let result = apply_operation(&item, target.root());
-        outcomes.push(match result {
-            Ok(()) => outcome(&item, Outcome::Applied, "applied".to_owned()),
-            Err(ApplyFailure::Changed) => outcome(
-                &item,
-                Outcome::Blocked,
-                "path changed after planning".to_owned(),
-            ),
-            Err(ApplyFailure::RolledBack(message)) => outcome(&item, Outcome::RolledBack, message),
-            Err(ApplyFailure::RecoveryRequired(message)) => {
-                outcome(&item, Outcome::RecoveryRequired, message)
-            }
-            Err(ApplyFailure::Failed(message)) => outcome(&item, Outcome::Failed, message),
-        });
-    }
-    let final_observed = observe(target, config, library);
-    ApplyResult {
-        outcomes,
-        final_observed,
-    }
+    execute_locked(
+        &mut prepared,
+        authorization,
+        (target, config, library),
+        || Ok(()),
+    )
 }
 
 fn git_protection_matches(expected: &PathFacts, current: &PathFacts) -> bool {

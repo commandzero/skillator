@@ -87,7 +87,7 @@ If the Skill cannot resolve to a valid, Registered, available Library Skill, `m`
 
 When the same Skill also has an explicit Repository Enablement, the explicit `[✓] link` or `[✓] copy` state SHALL remain visible with an `also active in User Scope` warning.
 Ordinary repository mode changes SHALL remain available on that explicit Enablement.
-Space on an explicit Enablement SHALL stage removal of only the Repository Enablement and restore `[u] user` when User Scope still enables the Skill.
+Space on an individually selected Skill SHALL stage removal of its individual Repo contribution. The row SHALL restore `[u] user` when User Scope still enables the Skill and no Repo contribution remains.
 Removing a saved override SHALL retain a pending Disable action until save; canceling a newly staged override SHALL clear its pending Enable action.
 Space on an inherited-only row SHALL leave it unchanged and direct the user to its User tab for User Scope edits or to `m` for a repository link.
 All edits SHALL remain staged until save and SHALL obey existing reconciliation safeguards.
@@ -136,11 +136,11 @@ All edits SHALL remain staged until save and SHALL obey existing reconciliation 
 - **AND** Blocked conflicts remain blocked even with confirmation, and User Scope stays unchanged
 
 ### Requirement: Target bulk actions preserve intended modes
-Source rows SHALL show tri-state enabled rollups and child counts. Toggling a mixed or disabled Source SHALL enable every currently available child, including filtered or collapsed children, while preserving modes already assigned and using `link` for newly enabled Skills. Toggling an all-enabled Source SHALL disable every child, including preserved Unresolved Enablements. An unavailable Skill MUST NOT receive a new Enablement.
+Source rows SHALL show tri-state rollups and counts for individual selections. Toggling a mixed or disabled Source SHALL select all available eligible children individually, including filtered or collapsed children, keeping existing modes and defaulting new ones to `link`. Toggling an all-selected Source SHALL remove its individual selections, including Unresolved Enablements. Skillset contributions SHALL remain active.
 
 #### Scenario: Bulk enable mixed Source
 - **WHEN** a Source contains enabled, disabled, filtered, and collapsed valid Skills
-- **THEN** toggling its divider enables all available children, preserves existing modes, and assigns `link` only to newly enabled children
+- **THEN** toggling its divider selects all available eligible children individually, preserves existing modes, and assigns `link` only to newly enabled children
 ### Requirement: Desired, observed, and pending action remain distinguishable
 Checkboxes SHALL represent staged desired state. Mode SHALL display compact `link`, `copy`, `user`, or Library-acquisition `move`. The Action column SHALL distinguish pending Enable, Disable, Convert, Repair, Register, Unregister, Move, Copy, and Link work while remaining blank for no-op rows. Observed states including In Sync, Missing, Diverged Copy, and Unresolved SHALL remain available in the contextual inspector instead of occupying Description or Action. Non-Skill directory diagnostics SHALL appear as selectable diagnostics above the Skill rows rather than as fake Skills. An absent Skill Directory staged during first Repository setup SHALL be ordinary pending Save work and MUST NOT produce an initialization or missing-control-file Diagnostic row; existing malformed, uninspectable, or unexpectedly incomplete directories SHALL retain their diagnostics.
 
@@ -255,11 +255,15 @@ Switching Target, changing top-level scope, or changing Library host while edits
 - **THEN** the pending changes remain in the User session and are saved only to User configuration
 
 ### Requirement: All interactive edits remain staged until save
-Checking, unchecking, changing modes, registration changes, follower additions, and directory edits SHALL remain in memory until an explicit save. Quitting or discarding SHALL leave configuration and Materializations unchanged. Library inventory save SHALL write only Library configuration; follower-registration save SHALL write only `~/.skillator/config.yaml`. These SHALL be distinct save plans, and a combined save request SHALL report each outcome without claiming cross-file atomicity. Remote inventory SHALL remain read-only. User Scope save SHALL write only `~/.agents/skillator.yaml`, and Repository save SHALL write only the current repository's `.agents/skillator.yaml` before its respective reconciliation.
+Checking, unchecking, changing modes, registration changes, follower additions, directory edits, and Skillset edits SHALL remain in memory until an explicit save. Quitting or discarding SHALL leave configuration and Materializations unchanged. Local Library save SHALL persist Library inventory edits and Skillset definition edits in their respective catalog or configuration. Follower-registration save SHALL write only `~/.skillator/config.yaml`. These SHALL be distinct save plans, and a combined save request SHALL report each outcome without claiming cross-file atomicity. Remote inventory and delivered Skillset definitions SHALL remain read-only. User Scope and Repository saves SHALL persist their respective desired configuration and apply reconciliation with scope-local managed state.
 
 #### Scenario: Quit after staging Target changes
 - **WHEN** a user stages Enablement edits and quits without saving
 - **THEN** Repository Configuration and filesystem Materializations remain unchanged
+
+#### Scenario: Save a directory's Skillset toggles
+- **WHEN** a user stages Skillset toggles on a User or Repo tab and saves
+- **THEN** the selected scope persists the toggles and shows the result of reconciliation
 ### Requirement: Save confirmation respects safety classification
 Pressing `s` SHALL always show a confirmation, even for a clean or Safe-only plan. `Ctrl+S` SHALL skip confirmation only when every planned change is Safe. Confirmation questions and confirmation hotkeys SHALL use the off-white title color. Ordinary desired-action lines SHALL use the normal foreground and MUST NOT be presented as warnings; only actual warning or error content SHALL receive yellow or red semantic accents. Any Guarded plan SHALL show one complete batch confirmation with only Proceed with all Guarded Changes or Return to Editing. Blocked Changes SHALL be listed but MUST NOT be authorizable.
 
@@ -668,3 +672,26 @@ Help and user documentation SHALL describe row selection versus checkbox togglin
 #### Scenario: Learn mouse behavior from Help
 - **WHEN** the user opens Help
 - **THEN** mouse gestures and keyboard alternatives are available in its scrollable content without replacing the existing key and mode reference
+
+### Requirement: The Library provides a Skillset editor
+The Library workspace SHALL provide a discoverable Skillset editor that supports searching and selecting members across Sources. It SHALL show source identity and explain unavailable members. Catalog edits SHALL remain staged until Save. Follower definitions SHALL be inspectable and read-only.
+
+#### Scenario: Create a Skillset across Sources
+- **WHEN** a user stages a new Skillset with members from several Sources and saves
+- **THEN** the Library lists the saved definition with those members and leaves scope selections unchanged
+
+#### Scenario: Discard membership edits
+- **WHEN** a user edits the membership and discards the staged changes
+- **THEN** the saved definition remains unchanged
+
+### Requirement: User and Repo show Skillset choices for the selected directory
+Each User and Repo Skill Directory SHALL expose a list of Skillsets with staged toggle state, membership details, and availability. Saved unavailable selections SHALL remain visible and can be disabled. Skill rows SHALL show their individual selection and contributing Skillsets. Existing Save review and discard behavior SHALL apply to all toggles and mode edits.
+
+#### Scenario: Inspect an enabled member
+- **WHEN** a Skill is selected individually and contributed by two enabled Skillsets in the current directory
+- **THEN** the row distinguishes the individual selection and its details identify both Skillsets
+
+#### Scenario: Toggle a Skillset from Repo while a member is active in User
+- **WHEN** the user enables a Repo Skillset containing a Skill active through User Scope
+- **THEN** Skillator stages a Repo Enablement and shows that the member is also active in User Scope
+- **AND** disabling the Repo Skillset restores the inherited display for members without another Repo contribution

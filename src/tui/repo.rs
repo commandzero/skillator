@@ -1,7 +1,7 @@
 //! Repository-owned directory loading, physical skills and tracking exceptions.
+use super::invalid;
 use super::model::{CheckState, Row, TargetTabScope};
 use super::target::{self, TargetTab};
-use super::{invalid, user};
 use crate::app::{AppPaths, TargetSession, TargetWorkflow, WorkflowError};
 use crate::config::{Fingerprint, LibraryConfig, RepositoryConfig, SkillDirectoryConfig};
 use crate::library::{LibrarySnapshot, inspect_skill_metadata};
@@ -131,12 +131,12 @@ pub(super) fn repository_skill_rows(
 
 pub(super) fn tabs(
     session: &TargetSession,
-    user_config: &RepositoryConfig,
+    effective: &RepositoryConfig,
+    inherited: &BTreeSet<crate::domain::SkillKey>,
     library: &LibrarySnapshot,
     library_config: &LibraryConfig,
 ) -> Vec<TargetTab> {
-    let observed = observe(&session.target, &session.config, library);
-    let inherited = user::user_enabled_skills(user_config);
+    let observed = observe(&session.target, effective, library);
     let mut tabs = session
         .config
         .skill_directories()
@@ -147,7 +147,7 @@ pub(super) fn tabs(
             library,
             library_config,
             &observed,
-            &inherited,
+            inherited,
             Some(&session.target),
         ))
         .map(|(directory, rows)| TargetTab {
@@ -175,19 +175,18 @@ pub(super) fn tabs(
 pub(super) fn rows_for_new_directory(
     directory: &SkillDirectoryConfig,
     session: &TargetSession,
-    user_config: &RepositoryConfig,
+    inherited: &BTreeSet<crate::domain::SkillKey>,
     library: &LibrarySnapshot,
     library_config: &LibraryConfig,
 ) -> Vec<Row> {
     let observed = observe(&session.target, &session.config, library);
-    let inherited = user::user_enabled_skills(user_config);
     target::rows_for_directory(
         directory,
         &session.config,
         library,
         library_config,
         &observed,
-        &inherited,
+        inherited,
         Some(&session.target),
     )
 }

@@ -4,11 +4,14 @@ use super::*;
 
 pub(super) fn scope_enablements_report(
     scope: &str,
-    context: (&Target, &RepositoryConfig),
+    (target, config, effective): (
+        &Target,
+        &RepositoryConfig,
+        &crate::skillsets::EffectiveScope,
+    ),
     observed: crate::target::ObservedState,
     mut diagnostics: Vec<ReportDiagnostic>,
 ) -> ScopeEnablementsReport {
-    let (target, config) = context;
     let observations = observed.enablements().collect::<Vec<_>>();
     let directories = config
         .skill_directories()
@@ -17,24 +20,7 @@ pub(super) fn scope_enablements_report(
             let enablements = observations
                 .iter()
                 .filter(|observation| observation.enablement().directory() == directory.key())
-                .map(|observation| ScopeEnablementReport {
-                    source: observation.enablement().skill().source().to_string(),
-                    skill: observation.enablement().skill().path().to_string(),
-                    materialized_name: observation.expected_entry().map(str::to_owned),
-                    materialization: match observation.enablement().materialization() {
-                        MaterializationKind::Linked => "linked",
-                        MaterializationKind::Copied => "copied",
-                    }
-                    .to_owned(),
-                    resolution: if observation.unresolved() {
-                        "unresolved"
-                    } else {
-                        "resolved"
-                    }
-                    .to_owned(),
-                    observed_state: materialization_state_name(observation.state()).to_owned(),
-                    comparison: comparison_name(observation.comparison()).to_owned(),
-                })
+                .map(|observation| describe_enablement(observation, config, effective))
                 .collect();
             let directory_diagnostics = observed
                 .directories()
@@ -61,6 +47,39 @@ pub(super) fn scope_enablements_report(
         root: target.root().to_string_lossy().into_owned(),
         directories,
         diagnostics,
+    }
+}
+
+fn describe_enablement(
+    observation: &crate::target::EnablementObservation,
+    config: &RepositoryConfig,
+    effective: &crate::skillsets::EffectiveScope,
+) -> ScopeEnablementReport {
+    let enablement = observation.enablement();
+    ScopeEnablementReport {
+        source: enablement.skill().source().to_string(),
+        skill: enablement.skill().path().to_string(),
+        materialized_name: observation.expected_entry().map(str::to_owned),
+        materialization: match enablement.materialization() {
+            MaterializationKind::Linked => "linked",
+            MaterializationKind::Copied => "copied",
+        }
+        .to_owned(),
+        resolution: if observation.unresolved() {
+            "unresolved"
+        } else {
+            "resolved"
+        }
+        .to_owned(),
+        observed_state: materialization_state_name(observation.state()).to_owned(),
+        comparison: comparison_name(observation.comparison()).to_owned(),
+        individually_selected: config.enablements().iter().any(|entry| {
+            entry.directory() == enablement.directory() && entry.skill() == enablement.skill()
+        }),
+        skillsets: effective
+            .contributors(enablement.directory(), enablement.skill())
+            .map(ToString::to_string)
+            .collect(),
     }
 }
 

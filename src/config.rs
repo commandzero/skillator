@@ -18,7 +18,7 @@ use syntax::*;
 
 use crate::domain::{
     Enablement, MaterializationKind, RepositoryRelativePath, SkillDirectoryKey, SkillKey,
-    SkillPath, SourceKey,
+    SkillPath, SkillsetId, SourceKey,
 };
 use crate::fs_safety::{rename_exchange, rename_noreplace};
 use serde::Deserialize;
@@ -31,6 +31,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const VERSION: u64 = 1;
+pub(crate) const SKILLSET_STATE_PATH: &str = ".agents/skillator-state.yaml";
+
+pub(crate) fn is_valid_managed_path(relative_path: &str) -> bool {
+    relative_path.contains('/') && !conversion::overlaps_protected_path(relative_path)
+}
+
 static STAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +99,8 @@ pub enum RenderError {
 pub enum SaveError {
     #[error("Configuration changed since it was loaded; reopen it and try again")]
     Stale,
+    #[error("{0}")]
+    ChangedPlan(String),
     #[error("cannot save configuration: {0}")]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -104,6 +112,8 @@ pub struct SkillDirectoryConfig {
     key: SkillDirectoryKey,
     path: RepositoryRelativePath,
     label: Option<String>,
+    skillsets: BTreeSet<SkillsetId>,
+    skill_modes: BTreeMap<SkillKey, MaterializationKind>,
 }
 
 impl SkillDirectoryConfig {
@@ -112,7 +122,13 @@ impl SkillDirectoryConfig {
         path: RepositoryRelativePath,
         label: Option<String>,
     ) -> Self {
-        Self { key, path, label }
+        Self {
+            key,
+            path,
+            label,
+            skillsets: BTreeSet::new(),
+            skill_modes: BTreeMap::new(),
+        }
     }
 
     pub fn key(&self) -> &SkillDirectoryKey {
@@ -125,6 +141,42 @@ impl SkillDirectoryConfig {
 
     pub fn label(&self) -> Option<&str> {
         self.label.as_deref()
+    }
+
+    pub(crate) fn skillsets(&self) -> &BTreeSet<SkillsetId> {
+        &self.skillsets
+    }
+
+    pub(crate) fn set_skillset(&mut self, id: SkillsetId, enabled: bool) {
+        if enabled {
+            self.skillsets.insert(id);
+        } else {
+            self.skillsets.remove(&id);
+        }
+    }
+
+    pub(crate) fn mode_for_skillset_member(&self, skill: &SkillKey) -> MaterializationKind {
+        self.skill_modes
+            .get(skill)
+            .copied()
+            .unwrap_or(MaterializationKind::Linked)
+    }
+
+    pub(crate) fn set_skillset_member_mode(
+        &mut self,
+        skill: SkillKey,
+        mode: Option<MaterializationKind>,
+    ) {
+        if let Some(MaterializationKind::Copied) = mode {
+            self.skill_modes.insert(skill, MaterializationKind::Copied);
+        } else {
+            self.skill_modes.remove(&skill);
+        }
+    }
+
+    pub(crate) fn retain_skillset_preferences(&mut self, prior: &Self) {
+        self.skillsets.clone_from(&prior.skillsets);
+        self.skill_modes.clone_from(&prior.skill_modes);
     }
 
     pub fn agents_preset() -> Self {
@@ -228,8 +280,23 @@ impl RepositoryConfig {
         &self.enablements
     }
 
+    pub(crate) fn has_skillsets(&self) -> bool {
+        self.skill_directories
+            .iter()
+            .any(|directory| !directory.skillsets().is_empty())
+    }
+
     pub fn with_enablements(&self, enablements: Vec<Enablement>) -> Result<Self, Vec<ConfigIssue>> {
-        Self::new(self.skill_directories.clone(), enablements)
+        let mut directories = self.skill_directories.clone();
+        for enablement in &enablements {
+            if let Some(directory) = directories
+                .iter_mut()
+                .find(|directory| directory.key() == enablement.directory())
+            {
+                directory.skill_modes.remove(enablement.skill());
+            }
+        }
+        Self::new(directories, enablements)
     }
 
     pub fn with_skill_directories(
@@ -389,6 +456,19 @@ struct RawTargetDirectory {
     label: Option<String>,
     #[serde(default)]
     skills: BTreeMap<String, RawTargetSkill>,
+    #[serde(default)]
+    skillsets: Vec<SkillsetId>,
+    #[serde(default)]
+    skill_modes: Vec<RawSkillMode>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSkillMode {
+    source: SourceKey,
+    path: SkillPath,
+    #[serde(rename = "type")]
+    mode: MaterializationKind,
 }
 
 #[derive(Deserialize)]
@@ -480,6 +560,54 @@ pub fn save_library(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn skillset_preferences_round_trip_per_directory() {
+        let input = br#"version: 1
+agents:
+  path: .agents/skills
+  skills:
+    tdd:
+      source: matt/skills
+      type: copied
+  skillsets:
+    - 'c0000000000000000000000000000000'
+    - 'a0000000000000000000000000000000'
+claude:
+  path: .claude/skills
+  skills: {}
+  skillsets:
+    - 'b0000000000000000000000000000000'
+  skill_modes:
+    - source: matt/skills
+      path: tdd
+      type: copied
+"#;
+        let LoadResult::Valid(loaded) = RepositoryConfigCodec::parse(input) else {
+            panic!("failed to parse Skillset configuration");
+        };
+        let config = loaded.value();
+        assert_eq!(
+            config.enablements()[0].materialization(),
+            MaterializationKind::Copied
+        );
+        assert_eq!(config.skill_directories()[0].skillsets().len(), 2);
+        assert_eq!(config.skill_directories()[1].skillsets().len(), 1);
+        assert_eq!(
+            config.skill_directories()[1].mode_for_skillset_member(config.enablements()[0].skill()),
+            MaterializationKind::Copied
+        );
+        let output = RepositoryConfigCodec::render(config).unwrap();
+        let LoadResult::Valid(round_trip) = RepositoryConfigCodec::parse(output.as_bytes()) else {
+            panic!("failed to parse rendered Skillset configuration");
+        };
+        assert_eq!(round_trip.value(), config);
+        assert!(
+            !RepositoryConfigCodec::render(&RepositoryConfig::first_run())
+                .unwrap()
+                .contains("skillsets")
+        );
+    }
 
     #[test]
     fn structural_validation_collects_independent_repository_issues() {
