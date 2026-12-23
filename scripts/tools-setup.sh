@@ -15,5 +15,6 @@ curl --fail --location --retry 3 "https://github.com/rhysd/actionlint/releases/d
 printf '%s  %s\n' "$digest" ".tools/${archive}" | shasum -a 256 --check
 tar -xzf ".tools/${archive}" -C .tools/bin actionlint
 npm install --prefix .tools --no-audit --no-fund --save-exact "@fission-ai/openspec@${OPENSPEC_VERSION}"
-rustup run 1.97.1 cargo install okf --version "$OKF_VERSION" --locked --root .tools
+select_rust_toolchain "$RUST_DEV_VERSION"
+cargo install okf --version "$OKF_VERSION" --locked --root .tools
 echo 'Tools installed under .tools. ShellCheck must also be on PATH.'
