@@ -1,9 +1,9 @@
 //! Report and register transactional CLI enablement saves.
 use super::*;
-use crate::reconcile::{CliTransaction, ConfigurationEdit, TransactionResult};
+use crate::reconcile::{ConfigurationEdit, ScopeTransaction, TransactionResult};
 
 pub(super) struct CliSave<'a> {
-    pub(super) transaction: CliTransaction<'a>,
+    pub(super) transaction: ScopeTransaction<'a>,
     pub(super) diagnostics: Vec<ReportDiagnostic>,
     pub(super) configuration_action: Option<&'static str>,
 }
@@ -14,14 +14,14 @@ impl<'a> CliSave<'a> {
         scope: (&'a Target, &'a RepositoryConfig, &'a LibrarySnapshot),
         configuration: ConfigurationEdit<'a>,
         force: bool,
-    ) -> CliTransaction<'a> {
+    ) -> ScopeTransaction<'a> {
         let (target, desired, library) = scope;
         let authorization = if force {
             Authorization::AllGuarded
         } else {
             Authorization::SafeOnly
         };
-        CliTransaction {
+        ScopeTransaction {
             prepared,
             target,
             desired,
@@ -41,7 +41,7 @@ impl<'a> CliSave<'a> {
         }
         let result = self
             .transaction
-            .run(|| scope.map_or(Ok(()), |scope| scope.revalidate(target)))
+            .run_cli(|| scope.map_or(Ok(()), |scope| scope.revalidate(target)))
             .map_err(save_error)?;
         let root = self.transaction.target.root();
         let force = self.transaction.authorization == Authorization::AllGuarded;

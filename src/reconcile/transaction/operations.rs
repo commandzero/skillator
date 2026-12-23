@@ -1,10 +1,10 @@
-//! CLI plan preconditions and reversible execution.
+//! Scope plan preconditions and reversible execution.
 use super::journal::Stage;
 use super::*;
 use crate::reconcile::execution::{MaterializationStage, require_removal_identity};
 
 impl PlanItem {
-    pub(super) fn verify_cli_source(&self) -> Result<(), ApplyFailure> {
+    pub(super) fn verify_source(&self) -> Result<(), ApplyFailure> {
         if let Some(materialization) = self.materialization() {
             materialization.validate_source().map_err(|error| {
                 failed(format!(
@@ -18,7 +18,7 @@ impl PlanItem {
         Ok(())
     }
 
-    pub(super) fn validate_for_cli(&self, target: &Target) -> Result<(), ApplyFailure> {
+    pub(super) fn validate_for_transaction(&self, target: &Target) -> Result<(), ApplyFailure> {
         let path = &self.path;
         ensure_contained_physical_parent(path, target.root())?;
         match &self.operation {
@@ -34,7 +34,7 @@ impl PlanItem {
             Operation::CreateDirectory => require_fingerprint(path, &EntryFingerprint::Missing),
             Operation::Materialize { expected, .. } => {
                 require_fingerprint(path, expected)?;
-                self.verify_cli_source()
+                self.verify_source()
             }
             Operation::Recover {
                 artifact,
@@ -52,7 +52,10 @@ impl PlanItem {
         }
     }
 
-    pub(super) fn apply_for_cli(&self, journal: &mut Journal<'_>) -> Result<(), ApplyFailure> {
+    pub(super) fn apply_in_transaction(
+        &self,
+        journal: &mut Journal<'_>,
+    ) -> Result<(), ApplyFailure> {
         let path = &self.path;
         match &self.operation {
             Operation::CreateDirectory => journal.ensure_directories(path),

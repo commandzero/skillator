@@ -1,7 +1,7 @@
 //! Pure reconciliation planning and guarded execution.
 
 mod transaction;
-pub(crate) use transaction::{CliTransaction, ConfigurationEdit, TransactionResult};
+pub(crate) use transaction::{ConfigurationEdit, ScopeTransaction, TransactionResult};
 
 mod recovery;
 use recovery::{plan_recovery, target_path_facts};

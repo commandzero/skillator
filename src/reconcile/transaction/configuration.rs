@@ -2,7 +2,6 @@
 use super::*;
 use crate::config::Fingerprint;
 use crate::fs_safety::PhysicalDirectory;
-use journal::Cleanup;
 
 pub(crate) struct ConfigurationEdit<'a> {
     pub(crate) path: &'a Path,
@@ -13,26 +12,6 @@ pub(crate) struct ConfigurationEdit<'a> {
 impl ConfigurationEdit<'_> {
     pub(crate) fn changed(&self) -> bool {
         self.expected != &Fingerprint::for_bytes(self.bytes)
-    }
-
-    /// Keep the undo record until a save verifies the inputs to its prepared reconciliation.
-    pub(crate) fn publish_checked(
-        &self,
-        target: &Target,
-        verify_scope: impl FnOnce() -> Result<(), SaveError>,
-    ) -> Result<Cleanup, SaveError> {
-        let previous = self.previous(target)?;
-        let mut journal = Journal::new(target);
-        let publication = self.publish(target, &previous, &mut journal);
-        let preserve_holdings = matches!(publication, Err(ApplyFailure::RecoveryRequired(_)));
-        let result = publication
-            .and_then(|()| self.verify_published(target, &previous, &journal))
-            .map_err(save_failure)
-            .and_then(|()| verify_scope());
-        match result {
-            Ok(()) => Ok(journal.finish()),
-            Err(error) => Err(rollback_configuration(journal, error, preserve_holdings)),
-        }
     }
 
     pub(super) fn previous(&self, target: &Target) -> Result<EntryFingerprint, SaveError> {
@@ -50,7 +29,7 @@ impl ConfigurationEdit<'_> {
         }
     }
 
-    fn verify_current(
+    pub(super) fn verify_current(
         &self,
         target: &Target,
         expected: &EntryFingerprint,
@@ -101,21 +80,6 @@ impl ConfigurationEdit<'_> {
     }
 }
 
-fn rollback_configuration(
-    journal: Journal<'_>,
-    error: SaveError,
-    preserve_holdings: bool,
-) -> SaveError {
-    let cleanup = journal.rollback(preserve_holdings);
-    if cleanup.recovery.is_empty() {
-        return error;
-    }
-    SaveError::Io(std::io::Error::other(format!(
-        "{error}\n{}",
-        cleanup.recovery.join("\n")
-    )))
-}
-
-fn save_failure(error: ApplyFailure) -> SaveError {
+pub(super) fn save_failure(error: ApplyFailure) -> SaveError {
     SaveError::Io(std::io::Error::other(describe_failure(error)))
 }

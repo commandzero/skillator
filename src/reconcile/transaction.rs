@@ -5,6 +5,7 @@ use crate::config::SaveError;
 mod configuration;
 mod journal;
 mod operations;
+mod save;
 pub(crate) use configuration::ConfigurationEdit;
 use journal::Journal;
 
@@ -16,7 +17,7 @@ pub(crate) struct TransactionResult {
     pub(crate) retained: Vec<PathBuf>,
 }
 
-pub(crate) struct CliTransaction<'a> {
+pub(crate) struct ScopeTransaction<'a> {
     pub(crate) prepared: &'a PreparedPlan,
     pub(crate) target: &'a Target,
     pub(crate) desired: &'a RepositoryConfig,
@@ -25,10 +26,10 @@ pub(crate) struct CliTransaction<'a> {
     pub(crate) authorization: Authorization,
 }
 
-impl CliTransaction<'_> {
-    pub(crate) fn run(
+impl ScopeTransaction<'_> {
+    pub(crate) fn run_cli(
         &self,
-        verify_scope: impl FnOnce() -> Result<(), SaveError>,
+        verify_scope: impl Fn() -> Result<(), SaveError>,
     ) -> Result<TransactionResult, SaveError> {
         self.configuration.previous(self.target)?;
         let mut batch = Batch::new(self.target);
@@ -67,7 +68,7 @@ impl CliTransaction<'_> {
                     .to_owned(),
             ));
         }
-        item.validate_for_cli(self.target)
+        item.validate_for_transaction(self.target)
             .map_err(|error| failed_outcome(item, error))
     }
 
@@ -75,9 +76,13 @@ impl CliTransaction<'_> {
         &self,
         batch: &mut Batch<'_>,
         previous: &EntryFingerprint,
-        verify_scope: impl FnOnce() -> Result<(), SaveError>,
+        verify_scope: impl Fn() -> Result<(), SaveError>,
     ) {
         for item in self.prepared.plan.items() {
+            if let Err(error) = verify_scope() {
+                batch.configuration_error = Some(failed(error));
+                return;
+            }
             if let Err(outcome) = self.perform(item, &mut batch.journal) {
                 batch.outcomes.push(outcome);
                 return;
@@ -96,12 +101,13 @@ impl CliTransaction<'_> {
         &self,
         previous: &EntryFingerprint,
         journal: &mut Journal<'_>,
-        verify_scope: impl FnOnce() -> Result<(), SaveError>,
+        verify_scope: impl Fn() -> Result<(), SaveError>,
     ) -> Result<(), ApplyFailure> {
         journal.verify()?;
+        verify_scope().map_err(failed)?;
         self.configuration.publish(self.target, previous, journal)?;
         for item in self.prepared.plan.items() {
-            item.verify_cli_source()?;
+            item.verify_source()?;
         }
         self.configuration
             .verify_published(self.target, previous, journal)?;
@@ -110,7 +116,7 @@ impl CliTransaction<'_> {
 
     fn perform(&self, item: &PlanItem, journal: &mut Journal<'_>) -> Result<(), ApplyOutcome> {
         self.validate(item)?;
-        item.apply_for_cli(journal)
+        item.apply_in_transaction(journal)
             .map_err(|error| failed_outcome(item, error))
     }
 }

@@ -1,25 +1,67 @@
-//! Configuration inputs captured when preparing a Skillset reconciliation.
+//! Save a new desired configuration or reconcile an existing one.
+use super::*;
+use crate::config::Fingerprint;
+use crate::reconcile::ScopeTransaction;
 
-use crate::config::{Fingerprint, SaveError};
-use crate::reconcile::ConfigurationEdit;
-use std::path::Path;
-
-pub(in crate::app) struct ScopeConfiguration<'a> {
-    pub(in crate::app) publication: Option<ConfigurationEdit<'a>>,
-    pub(in crate::app) source: Option<(&'a Path, &'a Fingerprint)>,
-}
-
-impl ScopeConfiguration<'_> {
-    pub(super) fn verify_source(&self) -> Result<(), SaveError> {
-        self.source.map_or(Ok(()), |(path, expected)| {
-            verify_configuration_bytes(path, expected)
-        })
+impl SkillsetScopePlan {
+    pub(in crate::app) fn save(
+        &self,
+        transaction: ScopeTransaction<'_>,
+        source: Option<(&Path, &Fingerprint)>,
+        diagnostics: &mut Vec<ReportDiagnostic>,
+    ) -> Result<ApplyResult, WorkflowError> {
+        let target = transaction.target;
+        let verify = || {
+            self.revalidate(target)?;
+            source.map_or(Ok(()), |(path, expected)| {
+                verify_configuration_bytes(path, expected)
+            })
+        };
+        let (result, cleanup) = transaction
+            .save(verify, |result| {
+                if let Err(error) = self.save_state(target, result, diagnostics) {
+                    // Ordinary write failures are retryable. A stale input invalidates the save.
+                    verify()?;
+                    diagnostics.push(problem("skillset_state_not_saved", error));
+                }
+                Ok(())
+            })
+            .map_err(save_error)?;
+        crate::app::cli_save::append_transaction_diagnostics(
+            diagnostics,
+            cleanup.recovery,
+            cleanup.retained,
+        );
+        Ok(result)
     }
 
-    pub(super) fn verify_published(&self) -> Result<(), SaveError> {
-        self.publication.as_ref().map_or(Ok(()), |edit| {
-            verify_configuration_bytes(edit.path, &Fingerprint::for_bytes(edit.bytes))
-        })
+    pub(in crate::app) fn sync(
+        &self,
+        (prepared, authorization): (&mut PreparedPlan, Authorization),
+        (target, library, expected): (&Target, &LibrarySnapshot, &Fingerprint),
+        diagnostics: &mut Vec<ReportDiagnostic>,
+    ) -> Result<ApplyResult, WorkflowError> {
+        let path = target.root().join(LOCAL_TARGET_CONFIG);
+        let verify = || {
+            self.revalidate(target)?;
+            verify_configuration_bytes(&path, expected)
+        };
+        verify().map_err(save_error)?;
+        let mut stale = Ok(());
+        let result = execute_locked(
+            prepared,
+            authorization,
+            (target, self.config(), library),
+            || {
+                stale = verify().map_err(|error| error.to_string());
+                stale.clone()
+            },
+        );
+        match stale.and_then(|()| verify().map_err(|error| error.to_string())) {
+            Ok(()) => self.persist(target, &result, diagnostics),
+            Err(error) => diagnostics.push(problem("skillset_plan_stale", error)),
+        }
+        Ok(result)
     }
 }
 

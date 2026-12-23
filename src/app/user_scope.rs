@@ -237,7 +237,7 @@ impl UserScopeWorkflow {
 
     pub fn commit_save(
         paths: &AppPaths,
-        mut prepared: PreparedUserScopeSave,
+        prepared: PreparedUserScopeSave,
         authorization: Authorization,
     ) -> Result<CommandReport, WorkflowError> {
         let path = paths.user_config();
@@ -251,13 +251,16 @@ impl UserScopeWorkflow {
                 bytes: bytes.as_bytes(),
                 expected: &prepared.expected,
             };
-            let configuration = ScopeConfiguration {
-                publication: Some(edit),
-                source: None,
-            };
-            scope.run(
-                (&mut prepared.prepared, authorization),
-                (&prepared.target, &prepared.library, configuration),
+            scope.save(
+                ScopeTransaction {
+                    prepared: &prepared.prepared,
+                    target: &prepared.target,
+                    desired: scope.config(),
+                    library: &prepared.library,
+                    configuration: edit,
+                    authorization,
+                },
+                None,
                 &mut diagnostics,
             )?
         } else {

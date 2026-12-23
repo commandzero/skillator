@@ -105,6 +105,31 @@ impl Fixture {
     }
 }
 
+fn assert_user_selection_absent(paths: &AppPaths) {
+    assert!(!paths.user_config().exists());
+    assert!(
+        fs::symlink_metadata(paths.home().join(SKILL_ENTRY))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    );
+    assert!(!paths.home().join(SKILLSET_STATE_PATH).exists());
+}
+
+fn assert_repository_restored(root: &Path, original: &[u8], concurrent_state: &[u8]) {
+    assert_eq!(fs::read(root.join(LOCAL_TARGET_CONFIG)).unwrap(), original);
+    assert_eq!(
+        fs::read(root.join(SKILLSET_STATE_PATH)).unwrap(),
+        concurrent_state
+    );
+    let generated = [SKILL_ENTRY, ".agents/.gitignore"];
+    for path in generated {
+        assert!(
+            fs::symlink_metadata(root.join(path))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "{path}"
+        );
+    }
+}
+
 #[test]
 fn prepared_user_save_refuses_a_catalog_changed_before_commit() {
     let fixture = Fixture::new();
@@ -166,13 +191,36 @@ fn user_save_rejects_reconciliation_state_that_becomes_available_after_preview()
     assert!(!fixture.paths.user_config().exists());
 }
 
-#[test]
-fn user_save_rolls_back_new_configuration_when_catalog_changes_after_publication() {
+enum ChangeDuring {
+    Publication,
+    MemberStaging,
+}
+
+impl ChangeDuring {
+    fn inject(self, root: &Path, change: impl FnOnce() + 'static) {
+        let config = root.join(LOCAL_TARGET_CONFIG);
+        let fault = move || {
+            assert!(fs::read_to_string(config).unwrap().contains("skillsets:"));
+            change();
+        };
+        match self {
+            Self::Publication => {
+                on_next_checkpoint(Checkpoint::ConfigurationPublished, move |_| fault())
+            }
+            Self::MemberStaging => on_next_staging(root.join(SKILL_ENTRY), move || {
+                fault();
+                false
+            }),
+        }
+    }
+}
+
+fn assert_user_save_rejects_catalog_change(timing: ChangeDuring) {
     let fixture = Fixture::new();
     let prepared = fixture.prepare_user_save();
-    on_next_checkpoint(Checkpoint::ConfigurationPublished, move |path| {
-        assert!(fs::read_to_string(path).unwrap().contains("skillsets:"));
-        fs::write(fixture.catalog, b"changed catalog").unwrap();
+    let home = fixture.paths.home().canonicalize().unwrap();
+    timing.inject(&home, move || {
+        fs::write(fixture.catalog, b"changed catalog").unwrap()
     });
     let result = UserScopeWorkflow::commit_save(&fixture.paths, prepared, Authorization::SafeOnly);
     assert!(
@@ -181,15 +229,22 @@ fn user_save_rolls_back_new_configuration_when_catalog_changes_after_publication
             .to_string()
             .contains("catalog changed since preview")
     );
-    assert!(!fixture.paths.user_config().exists());
-    assert!(!fixture.paths.home().join(SKILL_ENTRY).exists());
-    assert!(!fixture.paths.home().join(SKILLSET_STATE_PATH).exists());
+    assert_user_selection_absent(&fixture.paths);
 }
 
 #[test]
-fn repository_save_restores_original_configuration_when_state_changes_after_publication() {
+fn user_save_rolls_back_new_configuration_when_catalog_changes_after_publication() {
+    assert_user_save_rejects_catalog_change(ChangeDuring::Publication);
+}
+
+#[test]
+fn user_save_reverses_publication_and_link_when_catalog_changes_during_staging() {
+    assert_user_save_rejects_catalog_change(ChangeDuring::MemberStaging);
+}
+
+fn assert_repo_save_rejects_state_change(timing: ChangeDuring) {
     let fixture = Fixture::new();
-    let root = fixture.init_repo();
+    let root = fixture.init_repo().canonicalize().unwrap();
     let initial = TargetWorkflow::load(&root).unwrap();
     let config = root.join(LOCAL_TARGET_CONFIG);
     save_repository(&config, &initial.config, &Fingerprint::Absent).unwrap();
@@ -197,12 +252,8 @@ fn repository_save_restores_original_configuration_when_state_changes_after_publ
     let session = TargetWorkflow::load(&root).unwrap();
     let desired = fixture.with_skillset(&session.config, true);
     let prepared = TargetWorkflow::prepare_save(&fixture.paths, &session, desired).unwrap();
-    let concurrent_state = root.join(SKILLSET_STATE_PATH);
-    let state_to_change = concurrent_state.clone();
-    on_next_checkpoint(Checkpoint::ConfigurationPublished, move |path| {
-        assert!(fs::read_to_string(path).unwrap().contains("skillsets:"));
-        fs::write(state_to_change, b"newer state").unwrap();
-    });
+    let state = root.join(SKILLSET_STATE_PATH);
+    timing.inject(&root, move || fs::write(state, b"newer state").unwrap());
     let result = TargetWorkflow::commit_save(prepared, Authorization::SafeOnly);
     assert!(
         result
@@ -210,9 +261,33 @@ fn repository_save_restores_original_configuration_when_state_changes_after_publ
             .to_string()
             .contains("state changed since preview")
     );
-    assert_eq!(fs::read(config).unwrap(), original);
-    assert_eq!(fs::read(concurrent_state).unwrap(), b"newer state");
-    assert!(!root.join(SKILL_ENTRY).exists());
+    assert_repository_restored(&root, &original, b"newer state");
+}
+
+#[test]
+fn repository_save_restores_original_configuration_when_state_changes_after_publication() {
+    assert_repo_save_rejects_state_change(ChangeDuring::Publication);
+}
+
+#[test]
+fn repo_save_restores_configuration_and_control_files_on_late_state_change() {
+    assert_repo_save_rejects_state_change(ChangeDuring::MemberStaging);
+}
+
+#[test]
+fn user_save_keeps_external_configuration_and_reverses_its_own_link() {
+    let fixture = Fixture::new();
+    let prepared = fixture.prepare_user_save();
+    let home = fixture.paths.home().canonicalize().unwrap();
+    let config = fixture.paths.user_config();
+    ChangeDuring::MemberStaging.inject(&home, move || fs::write(config, b"external").unwrap());
+
+    let result = UserScopeWorkflow::commit_save(&fixture.paths, prepared, Authorization::SafeOnly);
+    assert!(result.unwrap_err().to_string().contains("Cannot restore"));
+    assert_eq!(fs::read(fixture.paths.user_config()).unwrap(), b"external");
+    let entry = home.join(SKILL_ENTRY);
+    assert!(!entry.is_symlink());
+    assert!(!home.join(SKILLSET_STATE_PATH).exists());
 }
 
 #[test]
@@ -471,6 +546,33 @@ fn cli_skillset_save_rolls_back_materializations_when_the_published_plan_becomes
             .iter()
             .any(|item| item.message.contains("catalog changed since preview"))
     );
-    assert!(!fixture.paths.user_config().exists());
-    assert!(!skill.exists());
+    assert_user_selection_absent(&fixture.paths);
+}
+
+#[test]
+fn user_save_keeps_desired_selection_after_ordinary_io_failure_and_sync_retries() {
+    let fixture = Fixture::new();
+    let prepared = fixture.prepare_user_save();
+    let skill = fixture
+        .paths
+        .home()
+        .canonicalize()
+        .unwrap()
+        .join(SKILL_ENTRY);
+    crate::reconcile::fail_next_staging_at(skill.clone());
+    let report =
+        UserScopeWorkflow::commit_save(&fixture.paths, prepared, Authorization::SafeOnly).unwrap();
+    assert_eq!(report.exit_status, 1);
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|change| change.outcome == ReportOutcome::Failed)
+    );
+    let saved = UserScopeWorkflow::load(&fixture.paths).unwrap();
+    assert!(saved.config.has_skillsets());
+    assert!(!skill.is_symlink());
+    let retry = UserScopeWorkflow::sync(&fixture.paths, SyncMode::Apply { force: false }).unwrap();
+    assert_eq!(retry.exit_status, 0, "{retry:?}");
+    assert!(skill.is_symlink());
 }

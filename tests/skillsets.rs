@@ -472,3 +472,76 @@ fn worktree_sync_projects_sets_and_resolves_live_membership_in_each_checkout() {
     assert!(entry(fixture.repo.path(), "tdd").is_symlink());
     assert!(!entry(fixture.repo.path(), "spec").exists());
 }
+
+#[test]
+fn cross_source_skillset_toggles_independently_in_two_directories() {
+    let fixture = Fixture::new();
+    let home = fixture.home.path();
+    for (source, name) in [("openspec", "propose"), ("engineering", "review")] {
+        let skill = home.join(source).join("tools").join(name);
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Example\n---\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        home.join(".skillator/library.yaml"),
+        "version: 1\nlocations:\n  - path: '~/.skillator/library'\n  - path: '~/openspec'\n  - path: '~/engineering'\n",
+    ).unwrap();
+    let id = fixture.create(
+        "development",
+        &[
+            "local/library:tdd",
+            "local/openspec:tools/propose",
+            "local/engineering:tools/review",
+        ],
+    );
+    let root = fixture.repo.path();
+    fs::create_dir(root.join(".agents")).unwrap();
+    fs::write(
+        root.join(".agents/skillator.yaml"),
+        "version: 1\nagents:\n  path: '.agents/skills'\n  skills: {}\nclaude:\n  path: '.claude/skills'\n  skills: {}\n",
+    ).unwrap();
+    let toggle = |action, directory| {
+        fixture.command(
+            &[
+                "target",
+                "skillset",
+                action,
+                &format!("id:{id}"),
+                "--directory",
+                directory,
+            ],
+            0,
+        );
+    };
+    toggle("enable", "claude");
+    assert_directory_members(root, false, true);
+    toggle("enable", "agents");
+    assert_directory_members(root, true, true);
+    toggle("disable", "claude");
+    assert_directory_members(root, true, false);
+    fixture.command(&["sync", "target", "--check"], 0);
+}
+
+fn assert_directory_members(root: &Path, agents: bool, claude: bool) {
+    for (directory, enabled) in [(".agents/skills", agents), (".claude/skills", claude)] {
+        for member in ["tdd", "propose", "review"] {
+            let path = root.join(directory).join(member);
+            if enabled {
+                assert!(
+                    path.is_symlink() && path.join("SKILL.md").is_file(),
+                    "{path:?}"
+                );
+            } else {
+                assert!(
+                    path.symlink_metadata()
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                    "{path:?}"
+                );
+            }
+        }
+    }
+}

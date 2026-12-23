@@ -78,3 +78,86 @@ fn write_skill(location: &std::path::Path, name: &str) {
     )
     .unwrap();
 }
+
+#[test]
+fn skillset_only_selections_round_trip_in_user_and_repo_without_becoming_individual() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path().to_owned());
+    let repo = home.path().join("repo");
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    write_skill(&home.path().join(".skillator/library"), "alpha");
+    SkillsetWorkflow::edit(
+        &paths,
+        CatalogEdit::Create {
+            name: "development".to_owned(),
+            members: vec!["local/library:alpha".to_owned()],
+        },
+        SyncMode::Apply { force: false },
+    )
+    .unwrap();
+
+    for scope in [TargetTabScope::User, TargetTabScope::Repository] {
+        save_group(&paths, &repo, scope, true);
+        let state = load_target_data(&paths, &repo).unwrap().state;
+        let saved = target::scope_config(&state.tabs, scope).unwrap();
+        assert!(saved.has_skillsets());
+        assert!(saved.enablements().is_empty());
+        let plan = target::prepare_scope_save(&paths, &state, &state.tabs, scope).unwrap();
+        assert!(plan.plan().items().is_empty(), "{:?}", plan.plan());
+        assert_eq!(plan.commit(&paths).unwrap().exit_status, 0);
+    }
+
+    save_group(&paths, &repo, TargetTabScope::Repository, false);
+    assert!(!repo.join(".agents/skills/alpha").exists());
+    assert!(home.path().join(".agents/skills/alpha/SKILL.md").is_file());
+    save_group(&paths, &repo, TargetTabScope::User, false);
+    assert!(!home.path().join(".agents/skills/alpha").exists());
+}
+
+fn save_group(paths: &AppPaths, repo: &std::path::Path, scope: TargetTabScope, enable: bool) {
+    use crate::tui::model::{Action, Model, RowKind, Workspace};
+    use crate::tui::reducer::reduce;
+
+    let mut state = load_target_data(paths, repo).unwrap().state;
+    let tab = state
+        .tabs
+        .iter_mut()
+        .find(|tab| tab.scope == scope)
+        .unwrap();
+    let mut model = Model::new(Workspace::Target, tab.rows.clone());
+    model.selected = model
+        .rows
+        .iter()
+        .position(|row| row.kind == RowKind::Skillset)
+        .unwrap();
+    reduce(&mut model, Action::Toggle);
+    model.selected = model.rows.iter().position(Row::is_skill).unwrap();
+    let member = &model.rows[model.selected];
+    if enable {
+        assert_eq!(member.check, Some(CheckState::Unchecked));
+        assert_eq!(member.via_skillsets, ["development"]);
+        reduce(&mut model, Action::SwitchMode);
+    } else if scope == TargetTabScope::Repository {
+        assert_eq!(member.check, Some(CheckState::User));
+    }
+    tab.rows = model.rows;
+    let plan = target::prepare_scope_save(paths, &state, &state.tabs, scope).unwrap();
+    let report = plan.commit(paths).unwrap();
+    assert_eq!(report.exit_status, 0, "{report:?}");
+    if enable {
+        let root = if scope == TargetTabScope::User {
+            paths.home()
+        } else {
+            repo
+        };
+        let entry = root.join(".agents/skills/alpha");
+        assert!(entry.is_dir() && !entry.is_symlink());
+    }
+}

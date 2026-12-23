@@ -14,7 +14,6 @@ use crate::skillsets::{
 use std::collections::BTreeSet;
 
 mod configuration;
-pub(super) use configuration::ScopeConfiguration;
 
 pub(crate) fn inspect_effective_scope(
     paths: &AppPaths,
@@ -178,55 +177,26 @@ impl SkillsetScopePlan {
         StateSession::revalidate(target, &self.state).map_err(SaveError::ChangedPlan)
     }
 
-    pub(super) fn run(
-        &self,
-        (prepared, authorization): (&mut PreparedPlan, Authorization),
-        (target, library, configuration): (&Target, &LibrarySnapshot, ScopeConfiguration<'_>),
-        diagnostics: &mut Vec<ReportDiagnostic>,
-    ) -> Result<ApplyResult, WorkflowError> {
-        let verify_inputs = || {
-            self.revalidate(target)?;
-            configuration.verify_source()
-        };
-        verify_inputs().map_err(save_error)?;
-        if let Some(edit) = &configuration.publication {
-            let cleanup = edit
-                .publish_checked(target, verify_inputs)
-                .map_err(save_error)?;
-            super::cli_save::append_transaction_diagnostics(
-                diagnostics,
-                cleanup.recovery,
-                cleanup.retained,
-            );
-        }
-        let verify_apply = || {
-            verify_inputs()?;
-            configuration.verify_published()
-        };
-        let mut stale = Ok(());
-        let result = execute_locked(
-            prepared,
-            authorization,
-            (target, &self.effective.config, library),
-            || {
-                stale = verify_apply().map_err(|error| error.to_string());
-                stale.clone()
-            },
-        );
-        match stale.and_then(|()| verify_apply().map_err(|error| error.to_string())) {
-            Ok(()) => self.persist(target, &result, diagnostics),
-            Err(error) => diagnostics.push(problem("skillset_plan_stale", error)),
-        }
-        Ok(result)
-    }
-
     pub(super) fn persist(
         &self,
         target: &Target,
         result: &ApplyResult,
         diagnostics: &mut Vec<ReportDiagnostic>,
     ) {
-        let Ok(state) = &self.state else { return };
+        if let Err(error) = self.save_state(target, result, diagnostics) {
+            diagnostics.push(problem("skillset_state_not_saved", error));
+        }
+    }
+
+    fn save_state(
+        &self,
+        target: &Target,
+        result: &ApplyResult,
+        diagnostics: &mut Vec<ReportDiagnostic>,
+    ) -> Result<(), String> {
+        let Ok(state) = &self.state else {
+            return Ok(());
+        };
         let next = ScopeState {
             memberships: self.effective.memberships.clone(),
             entries: self.verified_entries(target, result, &state.state.entries),
@@ -234,9 +204,7 @@ impl SkillsetScopePlan {
         if self.has_pending_recovery(result, &next.entries) {
             diagnostics.push(problem("skillset_pending_removal", "Skillset entries may remain after recovery. Run sync again to verify and remove eligible entries.".to_owned()));
         }
-        if let Err(error) = state.save(target, &next) {
-            diagnostics.push(problem("skillset_state_not_saved", error));
-        }
+        state.save(target, &next)
     }
 
     fn has_pending_recovery(&self, result: &ApplyResult, entries: &[ManagedEntry]) -> bool {

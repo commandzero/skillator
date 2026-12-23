@@ -1,4 +1,4 @@
-//! Filesystem undo records for a CLI enablement transaction.
+//! Filesystem undo records for a scope transaction.
 use super::*;
 use crate::fs_safety::{EntryIdentity, PhysicalDirectory};
 use crate::reconcile::artifacts::{identify_new_directory, physical_parent};
@@ -77,6 +77,13 @@ impl<'a> Journal<'a> {
             holdings: Vec::new(),
             recovered: Vec::new(),
         }
+    }
+
+    /// A successful independent operation remains reversible until the scope inputs are final.
+    pub(super) fn absorb(&mut self, operation: Self) {
+        self.undo.extend(operation.undo);
+        self.holdings.extend(operation.holdings);
+        self.recovered.extend(operation.recovered);
     }
 
     pub(super) fn ensure_directories(&mut self, path: &Path) -> Result<(), ApplyFailure> {

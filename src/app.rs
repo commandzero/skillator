@@ -20,8 +20,8 @@ mod reports;
 use reports::*;
 mod cli_save;
 mod skillset_scope;
+use skillset_scope::SkillsetScopePlan;
 pub(crate) use skillset_scope::inspect_effective_scope;
-use skillset_scope::{ScopeConfiguration, SkillsetScopePlan};
 mod skillset_catalog;
 pub(crate) use skillset_catalog::{CatalogEdit, SkillsetList, SkillsetListEntry, SkillsetWorkflow};
 pub(crate) use skillset_scope::ScopeSkillsetEdit;
@@ -39,7 +39,8 @@ use crate::domain::{MaterializationKind, SkillDirectoryKey, SkillKey, SkillPath,
 use crate::library::{LibrarySnapshot, SkillValidity, expand_location, scan_library};
 use crate::reconcile::{
     Action, ApplyResult, Authorization, ConfigurationEdit, Outcome, Plan, PreparedPlan, Safety,
-    TargetBusy, TargetLocks, execute, prepare_transition_with_locks_and_repository_skills,
+    ScopeTransaction, TargetBusy, TargetLocks, execute,
+    prepare_transition_with_locks_and_repository_skills,
 };
 use crate::target::RepositorySkillExceptions;
 use crate::target::Target;
@@ -284,13 +285,9 @@ fn run_scope_sync(
                 } else {
                     Authorization::SafeOnly
                 };
-                let configuration = ScopeConfiguration {
-                    publication: None,
-                    source: Some((&config_path, expected)),
-                };
-                let result = scope.run(
+                let result = scope.sync(
                     (&mut prepared, authorization),
-                    (target, &library, configuration),
+                    (target, &library, expected),
                     &mut diagnostics,
                 )?;
                 report_apply(target.root(), &result, force, &mut diagnostics)
@@ -681,13 +678,16 @@ impl TargetStatePlanner {
                 bytes: &self.configuration_bytes,
                 expected: &self.configuration_expected,
             };
-            let configuration = ScopeConfiguration {
-                publication: Some(edit),
+            scope.save(
+                ScopeTransaction {
+                    prepared: &self.prepared,
+                    target: &self.target,
+                    desired: scope.config(),
+                    library: &self.library,
+                    configuration: edit,
+                    authorization,
+                },
                 source,
-            };
-            scope.run(
-                (&mut self.prepared, authorization),
-                (&self.target, &self.library, configuration),
                 &mut diagnostics,
             )?
         } else {
