@@ -70,50 +70,11 @@ pub(super) fn repository_skill_rows(
                 .map(|(_, suffix)| suffix.lines().map(str::to_owned).collect::<BTreeSet<_>>())
         })
         .unwrap_or_default();
-    let mut skills = Vec::new();
-    for path in observation.unmanaged_entries() {
-        let Ok(metadata) = std::fs::symlink_metadata(path) else {
-            continue;
-        };
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            continue;
-        }
-        let Ok(document) = std::fs::read_to_string(path.join("SKILL.md")) else {
-            continue;
-        };
-        let Some(repository_name) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        let Ok(metadata) = inspect_skill_metadata(document.as_bytes(), Some(&repository_name))
-        else {
-            continue;
-        };
-        if !metadata.errors.is_empty() {
-            continue;
-        }
-        let excepted = repository_tracking_rule(directory, &repository_name)
-            .is_some_and(|rule| exceptions.contains(&rule));
-        let relative = path.strip_prefix(target.root()).unwrap_or(path);
-        let tracked = target
-            .repository()
-            .facts_for(relative)
-            .is_ok_and(|facts| facts.tracked);
-        let mut row = Row::repository_skill(
-            repository_name,
-            metadata.name,
-            metadata.description,
-            document,
-            path,
-            tracked,
-            excepted,
-        );
-        row.warnings = metadata.warnings;
-        skills.push(row);
-    }
+    let mut skills: Vec<_> = observation
+        .unmanaged_entries()
+        .iter()
+        .filter_map(|path| repository_skill_row(path, target, directory, &exceptions))
+        .collect();
     if skills.is_empty() {
         return Vec::new();
     }
@@ -129,12 +90,46 @@ pub(super) fn repository_skill_rows(
     rows
 }
 
+fn repository_skill_row(
+    path: &Path,
+    target: &Target,
+    directory: &SkillDirectoryConfig,
+    exceptions: &BTreeSet<String>,
+) -> Option<Row> {
+    if !std::fs::symlink_metadata(path).ok()?.is_dir() {
+        return None;
+    }
+    let document = std::fs::read_to_string(path.join("SKILL.md")).ok()?;
+    let repository_name = path.file_name()?.to_str()?.to_owned();
+    let metadata = inspect_skill_metadata(document.as_bytes(), Some(&repository_name)).ok()?;
+    if !metadata.errors.is_empty() {
+        return None;
+    }
+    let excepted = repository_tracking_rule(directory, &repository_name)
+        .is_some_and(|rule| exceptions.contains(&rule));
+    let relative = path.strip_prefix(target.root()).unwrap_or(path);
+    let tracked = target
+        .repository()
+        .facts_for(relative)
+        .is_ok_and(|facts| facts.tracked);
+    let mut row = Row::repository_skill(
+        repository_name,
+        metadata.name,
+        metadata.description,
+        document,
+        path,
+        tracked,
+        excepted,
+    );
+    row.warnings = metadata.warnings;
+    Some(row)
+}
+
 pub(super) fn tabs(
     session: &TargetSession,
     effective: &RepositoryConfig,
     inherited: &BTreeSet<crate::domain::SkillKey>,
-    library: &LibrarySnapshot,
-    library_config: &LibraryConfig,
+    (library, library_config): (&LibrarySnapshot, &LibraryConfig),
 ) -> Vec<TargetTab> {
     let observed = observe(&session.target, effective, library);
     let mut tabs = session
@@ -176,8 +171,7 @@ pub(super) fn rows_for_new_directory(
     directory: &SkillDirectoryConfig,
     session: &TargetSession,
     inherited: &BTreeSet<crate::domain::SkillKey>,
-    library: &LibrarySnapshot,
-    library_config: &LibraryConfig,
+    (library, library_config): (&LibrarySnapshot, &LibraryConfig),
 ) -> Vec<Row> {
     let observed = observe(&session.target, &session.config, library);
     target::rows_for_directory(

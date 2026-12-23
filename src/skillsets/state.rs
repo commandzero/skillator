@@ -200,6 +200,14 @@ pub(crate) struct StateSession {
 }
 
 impl StateSession {
+    /// Read-only views can display selections without ownership evidence.
+    /// Reconciliation must use load() so it can report invalid state.
+    pub(crate) fn recorded_memberships(target: &Target) -> Vec<Membership> {
+        Self::load(target)
+            .map(|session| session.state.memberships)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn load(target: &Target) -> Result<Self, String> {
         let path = target.root().join(SKILLSET_STATE_PATH);
         let read =

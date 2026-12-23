@@ -27,10 +27,11 @@ pub(crate) fn inspect_effective_scope(
     } else {
         Catalog::default()
     };
-    let previous = StateSession::load(target)
-        .map(|session| session.state.memberships)
-        .unwrap_or_default();
-    resolve_scope(config, &catalog, &previous)
+    resolve_scope(
+        config,
+        &catalog,
+        &StateSession::recorded_memberships(target),
+    )
 }
 
 struct ScopeCatalog {

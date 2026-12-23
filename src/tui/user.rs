@@ -31,30 +31,17 @@ pub(super) fn load_user_for_tui(
     }
 }
 
-pub(super) fn user_enabled_skills(session: &UserScopeSession) -> BTreeSet<SkillKey> {
-    let mut skills = session
+/// Repo inheritance follows the last User save or sync, even if the live catalog changed.
+pub(super) fn user_enabled_skills(
+    config: &RepositoryConfig,
+    recorded: &[crate::skillsets::Membership],
+) -> BTreeSet<SkillKey> {
+    crate::skillsets::resolve_scope(config, &crate::skillsets::Catalog::default(), recorded)
         .config
         .enablements()
         .iter()
         .map(|enablement| enablement.skill().clone())
-        .collect::<BTreeSet<_>>();
-    if session.config.has_skillsets()
-        && let Ok(state) = crate::skillsets::StateSession::load(&session.target)
-    {
-        // Inheritance follows the membership recorded at User Save or sync.
-        let selected = crate::skillsets::resolve_scope(
-            &session.config,
-            &crate::skillsets::Catalog::default(),
-            &state.state.memberships,
-        );
-        skills.extend(
-            selected
-                .memberships
-                .into_iter()
-                .flat_map(|membership| membership.members),
-        );
-    }
-    skills
+        .collect()
 }
 
 pub(super) fn tabs(

@@ -18,6 +18,7 @@ use crate::domain::{
 };
 use crate::library::{LibrarySnapshot, SkillValidity};
 use crate::reconcile::Authorization;
+use crate::skillsets::{Catalog, StateSession, resolve_scope};
 use crate::target::{MaterializationState, ObservedState, Target};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +37,8 @@ pub(super) struct LoadedTargetState {
     pub(super) user: UserScopeSession,
     pub(super) repository: TargetSession,
     pub(super) tabs: Vec<TargetTab>,
+    catalog: Catalog,
+    inherited: BTreeSet<SkillKey>,
 }
 
 pub(super) struct TargetData {
@@ -289,8 +292,11 @@ fn reload_target_for_tui(
 ) -> Result<(LoadedTargetState, Option<String>, Option<String>), WorkflowError> {
     let (user, user_error) = user::load_user_for_tui(paths)?;
     let (repository, repository_error) = repo::load_repository_for_tui(paths, directory)?;
+    let catalog = crate::remote::load_skillset_catalog(paths.home())
+        .map(|session| session.catalog)
+        .unwrap_or_default();
     let mut state =
-        build_target_state_with_skillsets(user, repository, (library, library_config), Some(paths));
+        build_target_state_with_skillsets(user, repository, (library, library_config), catalog);
     if let Some(error) = library_error {
         for tab in &mut state.tabs {
             tab.rows
@@ -744,57 +750,53 @@ pub(super) fn build_target_state(
     library: &LibrarySnapshot,
     library_config: &LibraryConfig,
 ) -> LoadedTargetState {
-    build_target_state_with_skillsets(user, repository, (library, library_config), None)
+    build_target_state_with_skillsets(
+        user,
+        repository,
+        (library, library_config),
+        Catalog::default(),
+    )
 }
 
 fn build_target_state_with_skillsets(
     user: UserScopeSession,
     repository: TargetSession,
     (library, library_config): (&LibrarySnapshot, &LibraryConfig),
-    paths: Option<&AppPaths>,
+    catalog: Catalog,
 ) -> LoadedTargetState {
-    let user_scope =
-        paths.map(|paths| crate::app::inspect_effective_scope(paths, &user.target, &user.config));
-    let repo_scope = paths.map(|paths| {
-        crate::app::inspect_effective_scope(paths, &repository.target, &repository.config)
-    });
-    let user_effective = user_scope
-        .as_ref()
-        .map_or(&user.config, |scope| &scope.config);
-    let repo_effective = repo_scope
-        .as_ref()
-        .map_or(&repository.config, |scope| &scope.config);
-    let mut tabs = user::tabs(&user, user_effective, library, library_config);
+    let recorded = StateSession::recorded_memberships(&user.target);
+    let user_scope = resolve_scope(&user.config, &catalog, &recorded);
+    let inherited = user::user_enabled_skills(&user.config, &recorded);
+    let repo_scope = resolve_scope(
+        &repository.config,
+        &catalog,
+        &StateSession::recorded_memberships(&repository.target),
+    );
+    let mut tabs = user::tabs(&user, &user_scope.config, library, library_config);
     tabs.extend(repo::tabs(
         &repository,
-        repo_effective,
-        &user::user_enabled_skills(&user),
-        library,
-        library_config,
+        &repo_scope.config,
+        &inherited,
+        (library, library_config),
     ));
-    if let Some(paths) = paths {
-        let catalog = crate::remote::load_skillset_catalog(paths.home())
-            .map(|session| session.catalog)
-            .unwrap_or_default();
-        for tab in &mut tabs {
-            let effective = match tab.scope {
-                TargetTabScope::User => user_scope.as_ref(),
-                TargetTabScope::Repository => repo_scope.as_ref(),
-            };
-            if let Some(effective) = effective {
-                super::skillsets::add_scope_rows(
-                    &mut tab.rows,
-                    &tab.directory,
-                    effective,
-                    (&catalog, library),
-                );
-            }
-        }
+    for tab in &mut tabs {
+        let effective = match tab.scope {
+            TargetTabScope::User => &user_scope,
+            TargetTabScope::Repository => &repo_scope,
+        };
+        super::skillsets::add_scope_rows(
+            &mut tab.rows,
+            &tab.directory,
+            &effective.memberships,
+            (&catalog, library),
+        );
     }
     LoadedTargetState {
         user,
         repository,
         tabs,
+        catalog,
+        inherited,
     }
 }
 
@@ -1035,7 +1037,7 @@ fn apply_directory_edit(
     if edit {
         state.tabs[model.directory_index].directory = candidate;
     } else {
-        let rows = rows_for_new_tab(paths, state, (&candidate, scope), (library, library_config));
+        let rows = rows_for_new_tab(state, (&candidate, scope), (library, library_config));
         state.tabs.push(TargetTab {
             scope,
             rows,
@@ -1050,7 +1052,6 @@ fn apply_directory_edit(
 }
 
 fn rows_for_new_tab(
-    paths: &AppPaths,
     state: &LoadedTargetState,
     (candidate, scope): (&SkillDirectoryConfig, TargetTabScope),
     (library, library_config): (&LibrarySnapshot, &LibraryConfig),
@@ -1062,21 +1063,11 @@ fn rows_for_new_tab(
         TargetTabScope::Repository => repo::rows_for_new_directory(
             candidate,
             &state.repository,
-            &user::user_enabled_skills(&state.user),
-            library,
-            library_config,
+            &state.inherited,
+            (library, library_config),
         ),
     };
-    if let Ok(catalog) = crate::remote::load_skillset_catalog(paths.home()) {
-        let effective =
-            crate::skillsets::resolve_scope(&RepositoryConfig::empty(), &catalog.catalog, &[]);
-        super::skillsets::add_scope_rows(
-            &mut rows,
-            candidate,
-            &effective,
-            (&catalog.catalog, library),
-        );
-    }
+    super::skillsets::add_scope_rows(&mut rows, candidate, &[], (&state.catalog, library));
     rows
 }
 
@@ -1529,31 +1520,26 @@ fn directory_skill_inventory(
     (library, library_config): (&LibrarySnapshot, &LibraryConfig),
     inherited_user: &BTreeSet<SkillKey>,
 ) -> SkillInventory {
-    let mut skills: BTreeMap<(String, String), (String, String, bool)> = BTreeMap::new();
+    let mut skills = SkillInventory::new();
     for source in library.sources() {
         for skill in source
             .skills()
             .filter(|skill| skill.validity() == SkillValidity::Valid)
-            .filter(|skill| {
-                library_config.is_visible(&SkillKey::new(
-                    source.key().clone(),
-                    SkillPath::parse(skill.path()).expect("discovered Skill path is valid"),
-                ))
-            })
         {
-            skills.insert(
-                (source.key().as_str().to_owned(), skill.path().to_owned()),
-                (
-                    skill.name().unwrap_or(skill.path()).to_owned(),
-                    skill.description().unwrap_or("").to_owned(),
-                    library
-                        .resolve(&SkillKey::new(
-                            source.key().clone(),
-                            SkillPath::parse(skill.path()).expect("discovered Skill path is valid"),
-                        ))
-                        .is_some(),
-                ),
+            let key = SkillKey::new(
+                source.key().clone(),
+                SkillPath::parse(skill.path()).expect("discovered Skill path is valid"),
             );
+            if library_config.is_visible(&key) {
+                skills.insert(
+                    (source.key().as_str().to_owned(), skill.path().to_owned()),
+                    (
+                        skill.name().unwrap_or(skill.path()).to_owned(),
+                        skill.description().unwrap_or("").to_owned(),
+                        library.resolve(&key).is_some(),
+                    ),
+                );
+            }
         }
     }
     for enablement in config
@@ -1562,47 +1548,26 @@ fn directory_skill_inventory(
         .chain(observed.enablements().map(|item| item.enablement()))
         .filter(|enablement| enablement.directory() == directory.key())
     {
-        skills
-            .entry((
-                enablement.skill().source().as_str().to_owned(),
-                enablement.skill().path().as_str().to_owned(),
-            ))
-            .or_insert_with(|| {
-                (
-                    enablement
-                        .skill()
-                        .path()
-                        .as_str()
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or("unavailable")
-                        .to_owned(),
-                    "Skill not found or unreadable".to_owned(),
-                    false,
-                )
-            });
+        add_missing_skill(
+            &mut skills,
+            enablement.skill(),
+            "Skill not found or unreadable",
+        );
     }
     for skill in inherited_user {
-        skills
-            .entry((
-                skill.source().as_str().to_owned(),
-                skill.path().as_str().to_owned(),
-            ))
-            .or_insert_with(|| {
-                (
-                    skill
-                        .path()
-                        .as_str()
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or("unavailable")
-                        .to_owned(),
-                    "Enabled for your user account".to_owned(),
-                    false,
-                )
-            });
+        add_missing_skill(&mut skills, skill, "Enabled for your user account");
     }
     skills
+}
+
+fn add_missing_skill(skills: &mut SkillInventory, skill: &SkillKey, description: &str) {
+    let path = skill.path().as_str();
+    skills
+        .entry((skill.source().as_str().to_owned(), path.to_owned()))
+        .or_insert_with(|| {
+            let name = path.rsplit('/').next().unwrap_or("unavailable");
+            (name.to_owned(), description.to_owned(), false)
+        });
 }
 
 fn materialization_state(state: &MaterializationState) -> &'static str {
@@ -1737,6 +1702,39 @@ mod directory_edit_tests {
             edit,
             &value,
         );
+    }
+
+    #[test]
+    fn new_directory_uses_the_same_skillset_catalog_until_reload() {
+        use crate::app::{CatalogEdit, SkillsetWorkflow, SyncMode};
+
+        let (home, paths, original) = empty_user_fixture();
+        SkillsetWorkflow::edit(
+            &paths,
+            CatalogEdit::Create {
+                name: "development".to_owned(),
+                members: vec![],
+            },
+            SyncMode::Apply { force: false },
+        )
+        .unwrap();
+        let choices = |data: &TargetData| {
+            rows_for_new_tab(
+                &data.state,
+                (
+                    &SkillDirectoryConfig::claude_preset(),
+                    TargetTabScope::Repository,
+                ),
+                (&data.library, &data.library_session.config),
+            )
+            .into_iter()
+            .filter(|row| row.kind == RowKind::Skillset)
+            .map(|row| row.name)
+            .collect::<Vec<_>>()
+        };
+        assert!(choices(&original).is_empty());
+        let refreshed = load_target_data(&paths, &home.path().join("project")).unwrap();
+        assert_eq!(choices(&refreshed), ["development"]);
     }
 
     #[test]

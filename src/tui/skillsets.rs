@@ -4,7 +4,7 @@ use super::model::{CheckState, Row, RowKind};
 use crate::config::SkillDirectoryConfig;
 use crate::domain::{MaterializationKind, SkillKey, SkillPath, SourceKey};
 use crate::library::LibrarySnapshot;
-use crate::skillsets::{Catalog, EffectiveScope, Skillset};
+use crate::skillsets::{Catalog, Membership, Skillset};
 use std::collections::BTreeMap;
 
 mod editor;
@@ -48,7 +48,7 @@ pub(super) fn definition_row(
 pub(super) fn add_scope_rows(
     rows: &mut Vec<Row>,
     directory: &SkillDirectoryConfig,
-    effective: &EffectiveScope,
+    memberships: &[Membership],
     (catalog, library): (&Catalog, &LibrarySnapshot),
 ) {
     let mut sets = catalog
@@ -67,8 +67,7 @@ pub(super) fn add_scope_rows(
         .iter()
         .filter(|id| catalog.get(id).is_none())
     {
-        let previous = effective
-            .memberships
+        let previous = memberships
             .iter()
             .find(|item| &item.directory == directory.key() && &item.id == id);
         let set = Skillset {
