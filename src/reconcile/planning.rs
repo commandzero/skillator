@@ -1,6 +1,8 @@
 //! Pure generation of materialization and control-file plan items.
 use super::*;
+use crate::domain::{SkillDirectoryKey, SkillKey};
 use crate::target::{DirectoryObservation, EnablementObservation};
+use std::collections::BTreeSet;
 
 pub fn plan(
     config: &RepositoryConfig,
@@ -8,9 +10,20 @@ pub fn plan(
     observed: &ObservedState,
 ) -> Plan {
     let _ = config;
+    plan_with_deferred(library, observed, &BTreeSet::new())
+}
+
+pub(super) type DeferredSkills = BTreeSet<(SkillDirectoryKey, SkillKey)>;
+
+pub(super) fn plan_with_deferred(
+    library: &LibrarySnapshot,
+    observed: &ObservedState,
+    deferred: &DeferredSkills,
+) -> Plan {
     Planner {
         library,
         observed,
+        deferred,
         items: Vec::new(),
         blocked_directories: Default::default(),
         planned_control_paths: Default::default(),
@@ -20,6 +33,7 @@ pub fn plan(
 struct Planner<'a> {
     library: &'a LibrarySnapshot,
     observed: &'a ObservedState,
+    deferred: &'a DeferredSkills,
     items: Vec<PlanItem>,
     blocked_directories: std::collections::BTreeSet<String>,
     planned_control_paths: std::collections::BTreeSet<PathBuf>,
@@ -30,7 +44,13 @@ impl Planner<'_> {
             self.plan_directory(directory);
         }
         for observation in self.observed.enablements() {
-            self.plan_enablement(observation);
+            let entry = observation.enablement();
+            if !self
+                .deferred
+                .contains(&(entry.directory().clone(), entry.skill().clone()))
+            {
+                self.plan_enablement(observation);
+            }
         }
         self.items.sort_by_key(|item| {
             let order = match item.action {
@@ -310,4 +330,55 @@ pub(super) fn materialize_action(kind: MaterializationKind) -> Action {
         MaterializationKind::Linked => Action::Link,
         MaterializationKind::Copied => Action::Copy,
     }
+}
+
+pub(super) fn disabled_entries(
+    staged: &RepositoryConfig,
+    original_observed: &ObservedState,
+) -> Vec<PlanItem> {
+    let disabled = original_observed
+        .enablements()
+        .filter(|entry| {
+            !staged.enablements().iter().any(|enablement| {
+                enablement.directory() == entry.enablement().directory()
+                    && enablement.skill() == entry.enablement().skill()
+            })
+        })
+        .filter_map(|entry| entry.path().map(|path| (entry, path.to_owned())))
+        .collect::<Vec<_>>();
+    disabled
+        .into_iter()
+        .map(|(entry, path)| {
+            let safety =
+                if entry.tracked() || entry.fingerprint() == &EntryFingerprint::Uninspectable {
+                    Safety::Blocked
+                } else if entry.comparison() == Comparison::InSync {
+                    Safety::Safe
+                } else {
+                    Safety::Guarded
+                };
+            PlanItem {
+                path,
+                action: Action::RemoveUnmanaged,
+                safety,
+                reason: if safety == Safety::Safe {
+                    "Remove the disabled skill's unchanged link or copy".to_owned()
+                } else if entry.tracked() {
+                    "Git tracks this disabled skill; Skillator cannot remove it".to_owned()
+                } else {
+                    "This disabled skill has changed; saving will remove its existing link or copy"
+                        .to_owned()
+                },
+                operation: if safety == Safety::Blocked {
+                    Operation::None
+                } else {
+                    Operation::Remove {
+                        expected: entry.fingerprint().clone(),
+                        identity: None,
+                        skillset_state: None,
+                    }
+                },
+            }
+        })
+        .collect()
 }

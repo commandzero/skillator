@@ -319,10 +319,14 @@ impl<'a> Observer<'a> {
     fn directory_control_content(&self, control_relative: &Path) -> Vec<u8> {
         let control_parent = control_relative.parent().unwrap_or_else(|| Path::new("."));
         let existing_control = fs::read(self.target.root().join(control_relative)).ok();
+        let mut entries = self
+            .control_entries_by_parent
+            .get(control_parent)
+            .expect("all configured directories have a control group")
+            .clone();
+        extend_control_entries(&mut entries, control_parent, self.target, self.config);
         control_file_content(
-            self.control_entries_by_parent
-                .get(control_parent)
-                .expect("all configured directories have a control group"),
+            &entries,
             control_parent,
             existing_control.as_deref(),
             self.repository_rules_by_parent.get(control_parent),
@@ -399,29 +403,37 @@ fn expected_entry_index(
     let mut expected_by_directory: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut expected_names = Vec::new();
     for enablement in config.enablements() {
-        let resolved = library.resolve(enablement.skill());
-        let expected = if enablement.skill().path().as_str() == "." {
-            resolved.and_then(|skill| skill.name()).map(str::to_owned)
-        } else {
-            enablement
-                .skill()
-                .path()
-                .as_str()
-                .rsplit('/')
-                .next()
-                .map(str::to_owned)
-        };
-        if let Some(name) = &expected {
+        let expected = expected_entry_name(enablement.skill(), library);
+        if let Some(name) = expected {
             *expected_by_directory
                 .entry(enablement.directory().as_str().to_owned())
                 .or_default()
-                .entry(name.clone())
+                .entry(name.to_owned())
                 .or_default() += 1;
         }
-        expected_names.push(expected);
+        expected_names.push(expected.map(str::to_owned));
     }
 
     (expected_by_directory, expected_names)
+}
+
+fn extend_control_entries(
+    entries: &mut BTreeSet<PathBuf>,
+    parent: &Path,
+    target: &Target,
+    config: &RepositoryConfig,
+) {
+    if parent != Path::new(".agents") {
+        return;
+    }
+    if config.has_skillsets()
+        || target
+            .root()
+            .join(crate::config::SKILLSET_STATE_PATH)
+            .exists()
+    {
+        entries.insert(PathBuf::from("skillator-state.yaml"));
+    }
 }
 
 fn control_rule_index(

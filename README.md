@@ -39,6 +39,29 @@ See [release support and installation checks](docs/release.md) for the exact mat
 
 Skills are linked by default, so library edits take effect immediately. Press `m` to switch to a separate copy. Skillator reports when a copy differs from the library.
 
+### Skillsets
+
+In Library, press `g` to create a Skillset. Name it, use Tab to move to member search, and select members with Space or a click. Enter stages the definition. Press `e` on a Skillset to rename it or edit its members, or `d` to stage its removal. Save applies staged Library edits.
+
+In User or Repo, choose a Skill Directory and toggle its Skillset rows with Space or a checkbox click. A skill stays enabled while an individual selection or any enabled Skillset in that directory supplies it. The skill's details show its contributing Skillsets. Use `m` on a member to choose a link or copy for that directory.
+
+The CLI accepts exact Skillset names and `id:<identifier>` selectors. Use the identifier shown by `list` to disable an unavailable Skillset. `--directory` selects a specific User or Repo Skill Directory. Mutations support `--check` and text, JSON, or YAML output.
+
+```sh
+skillator library skillset create development --skill mattpocock/skills:skills/engineering/tdd --check
+skillator library skillset create development --skill mattpocock/skills:skills/engineering/tdd
+skillator library skillset show development
+skillator target skillset enable development --check
+skillator target skillset enable development
+skillator target skillset list
+skillator user skillset enable development
+skillator library skillset edit development --name engineering
+skillator sync user
+skillator sync target
+```
+
+Library changes take effect in an enabled directory on the next Save or sync for that scope. A missing member is reported while available members are applied. A temporarily unavailable definition keeps its saved selection and existing managed entries.
+
 User installs skills across projects; Repo installs them for the current Git checkout. Library manages available skills. The first line selects a scope; `Tab` / `Shift+Tab` selects its directories or Library hosts. The bottom line identifies the active scope and path.
 
 Scope switches reuse the session's loaded Library/User/Repo views and refresh inventory and destination state in the background. First entry to User/Repo from explicit Library shows a loading view while observation runs. Completed refreshes wait while either destination scope has staged edits or an overlay is open, preserving checks, modes, directory choice, filters and collapsed groups. Save still validates live configuration and filesystem state.

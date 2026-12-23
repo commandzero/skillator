@@ -1,7 +1,7 @@
 //! Shared TUI state and row identities. Scope workflows own loading and persistence.
 
 use crate::acquisition::LibraryAcquisitionMode;
-use crate::domain::MaterializationKind;
+use crate::domain::{MaterializationKind, SkillKey, SkillsetId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -60,6 +60,7 @@ pub(super) enum RowKind {
     Location,
     Source,
     Skill,
+    Skillset,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +95,11 @@ pub struct Row {
     pub(super) inherited_user: bool,
     pub(super) repository_candidate: bool,
     pub(super) repository_name: Option<String>,
+    pub(super) skillset_id: Option<SkillsetId>,
+    pub(super) skillset_members: Vec<SkillKey>,
+    pub(super) via_skillsets: Vec<String>,
+    pub(super) initial_via_skillset: bool,
+    pub(super) member_mode: Option<MaterializationKind>,
 }
 
 pub(super) struct SkillInventoryRow {
@@ -112,7 +118,7 @@ pub(super) struct SkillInventoryRow {
 }
 
 impl Row {
-    fn new(kind: RowKind, name: String) -> Self {
+    pub(super) fn new(kind: RowKind, name: String) -> Self {
         Self {
             kind,
             name,
@@ -144,6 +150,11 @@ impl Row {
             inherited_user: false,
             repository_candidate: false,
             repository_name: None,
+            skillset_id: None,
+            skillset_members: Vec::new(),
+            via_skillsets: Vec::new(),
+            initial_via_skillset: false,
+            member_mode: None,
         }
     }
 
@@ -363,6 +374,7 @@ pub enum Overlay {
         input: String,
         selected: usize,
     },
+    SkillsetEditor(Box<super::skillsets::Editor>),
     FollowerEditor(String),
     FollowerProbe {
         name: String,
@@ -549,7 +561,9 @@ impl Model {
                         })
                     })
             }
-            RowKind::Skill if filtering => row_matches_filter(row, &self.filter, pending_only),
+            RowKind::Skill | RowKind::Skillset if filtering => {
+                row_matches_filter(row, &self.filter, pending_only)
+            }
             RowKind::Skill => {
                 !row_identity(row).is_some_and(|identity| self.collapsed.contains(identity))
             }
@@ -598,7 +612,7 @@ impl Model {
                     .is_some_and(|identity| matching_groups.contains(identity))
                     .then_some(index)
                     .or_else(|| row_matches_filter(row, needle, pending_only).then_some(index)),
-                RowKind::Skill if filtering => {
+                RowKind::Skill | RowKind::Skillset if filtering => {
                     row_matches_filter(row, needle, pending_only).then_some(index)
                 }
                 RowKind::Skill => (!row_identity(row)
@@ -734,6 +748,11 @@ pub enum Action {
     Quit,
     ChangeTarget,
     AddDirectory,
+    NewSkillset,
+    SkillsetFocusName,
+    SkillsetFocusSearch,
+    SkillsetSwitchInput,
+    SkillsetPick(usize),
     NewTargetTab,
     EditDirectory,
     DeleteDirectory,
@@ -762,6 +781,14 @@ pub enum Effect {
     ApplyLocationEdit {
         edit: bool,
         value: String,
+    },
+    OpenSkillsetEditor {
+        edit: bool,
+    },
+    StageSkillset {
+        id: Option<SkillsetId>,
+        name: String,
+        members: Vec<SkillKey>,
     },
     RefreshLibrary,
     ApplySourceKey(String),

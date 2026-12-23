@@ -46,9 +46,48 @@ impl RepositoryConfigCodec {
                 .filter(|enablement| enablement.directory() == &directory.key)
                 .collect::<Vec<_>>();
             render_directory_skills(directory.key.as_str(), entries, &mut output)?;
+            render_skillset_ids(&directory.skillsets, &mut output)?;
+            render_skillset_modes(&directory.skill_modes, &mut output)?;
         }
         Ok(output)
     }
+}
+
+fn render_skillset_ids(
+    selections: &BTreeSet<SkillsetId>,
+    output: &mut String,
+) -> Result<(), RenderError> {
+    if selections.is_empty() {
+        return Ok(());
+    }
+    output.push_str("  skillsets:\n");
+    for id in selections {
+        output.push_str(&format!("    - {}\n", quote(id.as_str())?));
+    }
+    Ok(())
+}
+
+fn render_skillset_modes(
+    modes: &BTreeMap<SkillKey, MaterializationKind>,
+    output: &mut String,
+) -> Result<(), RenderError> {
+    if modes.is_empty() {
+        return Ok(());
+    }
+    output.push_str("  skill_modes:\n");
+    for (skill, mode) in modes {
+        output.push_str(&format!(
+            "    - source: {}\n",
+            quote(skill.source().as_str())?
+        ));
+        output.push_str(&format!("      path: {}\n", quote(skill.path().as_str())?));
+        let mode = match mode {
+            MaterializationKind::Linked => "linked",
+            MaterializationKind::Copied => "copied",
+        };
+        output.push_str(&format!("      type: {mode}\n"));
+    }
+    Ok(())
 }
 
 pub struct LibraryConfigCodec;

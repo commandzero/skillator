@@ -80,6 +80,11 @@ impl PhysicalDirectory {
         Ok(fs::openat(&self.0, name, flags, mode)?.into())
     }
 
+    pub(crate) fn read_file(&self, name: &OsStr) -> io::Result<std::fs::File> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        Ok(fs::openat(&self.0, name, flags, Mode::empty())?.into())
+    }
+
     pub(crate) fn link(&self, target: &Path, name: &OsStr) -> io::Result<()> {
         fs::symlinkat(target, &self.0, name)?;
         Ok(())

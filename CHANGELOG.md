@@ -4,6 +4,10 @@ Notable user-facing changes are recorded here. Version headings link to the corr
 
 ## [Unreleased]
 
+### Added
+
+- Save Library skills as named Skillsets, deliver definitions to followers, and independently toggle multiple Skillsets in each User or Repo Skill Directory.
+
 ### Fixed
 
 - Roll back CLI Target and User enablement edits when reconciliation fails, and report where to recover any content that could not be restored safely (#54).

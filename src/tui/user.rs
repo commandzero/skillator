@@ -1,4 +1,8 @@
 //! User-owned directory loading and tab construction.
+
+#[cfg(test)]
+mod tests;
+
 use super::invalid;
 use super::model::{Row, TargetTabScope};
 use super::target::{self, TargetTab};
@@ -27,8 +31,13 @@ pub(super) fn load_user_for_tui(
     }
 }
 
-pub(super) fn user_enabled_skills(config: &RepositoryConfig) -> BTreeSet<SkillKey> {
-    config
+/// Repo inheritance follows the last User save or sync, even if the live catalog changed.
+pub(super) fn user_enabled_skills(
+    config: &RepositoryConfig,
+    recorded: &[crate::skillsets::Membership],
+) -> BTreeSet<SkillKey> {
+    crate::skillsets::resolve_scope(config, &crate::skillsets::Catalog::default(), recorded)
+        .config
         .enablements()
         .iter()
         .map(|enablement| enablement.skill().clone())
@@ -37,10 +46,11 @@ pub(super) fn user_enabled_skills(config: &RepositoryConfig) -> BTreeSet<SkillKe
 
 pub(super) fn tabs(
     session: &UserScopeSession,
+    effective: &RepositoryConfig,
     library: &LibrarySnapshot,
     library_config: &LibraryConfig,
 ) -> Vec<TargetTab> {
-    let observed = observe(&session.target, &session.config, library);
+    let observed = observe(&session.target, effective, library);
     session
         .config
         .skill_directories()

@@ -1,0 +1,25 @@
+change: add-skillsets
+reviewer: gpt-6.2-sol on Codex
+reviewed_at: "2026-11-29T09:27:17Z"
+notes: |
+  Compared the seven archived deltas in 6365070 with their committed main specs. All 15 additions and 13 modifications match, including all 88 scenarios. The archive tree matches the reviewed active change byte for byte. Existing capability titles, purposes, requirement order, unrelated requirements, and surviving scenarios were preserved. The new Skillsets capability uses the delta's authored purpose.
+
+  - The CLI contract covers catalog editing and error reporting, directory-specific toggles, contribution reporting, and ordinary User sync without rewriting desired configuration. The guarded removal smoke check confirmed that preview and unauthorized disable preserve the configuration, state, and copy, while explicit force removes the expected entry.
+  - Library rsync delivers the same Skillset identifiers and membership in either transfer direction. Follower definitions stay read-only, and activation, configuration, materializations, and reconciliation state stay local to each host.
+  - Materialization reconciliation preserves independent contributions and requires verified ownership, Git protection, and payload safety before removal. The synced scenarios include stale catalog and configuration inputs, publication rollback, linked worktrees, destination collisions, and retaining or pruning ownership records according to recovery state.
+  - The Skillsets capability defines stable identity across rename and name reuse, per-directory union semantics, persisted mode preferences, explicit reconciliation of live membership, and unavailable definitions and members.
+  - Target configuration retains the version 1 shape and adds optional per-directory selections and modes. Individual removal leaves a remaining Skillset contribution effective. Repo inspection continues to exclude inherited User selections and physical Repo skills.
+  - TUI workflows preserve explicit save and discard, read-only follower definitions, independent Repo choices, and modes. Bulk actions affect individual selections while inherited User rows remain visible alongside Repo contributions.
+  - User Scope extends reconciliation and inspection to Skillsets without using Git or control files. Repo tabs show recorded inherited User membership even when the member cannot currently be materialized. Catalog changes affect the inherited membership after User Save or sync.
+
+  Verified the implementation at c80a333 using local preflight, the targeted Skillset reconciliation and real rsync tests, an explicit guarded-removal smoke check, and the macOS terminal verification from implementation. Strict OpenSpec validation passed for the synchronized main specs and preserved archives.
+no_spec_deltas: false
+archive_tree: b1ae5ea4a949fcb68761ce8de797817cfc53a6ee
+specs:
+  openspec/specs/cli-contract/spec.md: 128b893e7d5f2148e8a035d63d61387023990c3b
+  openspec/specs/library-rsync/spec.md: ecbcdf5be9bcf0b057233595c5ae08a4ff2d6f59
+  openspec/specs/materialization-reconciliation/spec.md: 547783856b9f132459c459919093a467e06e95ef
+  openspec/specs/skillsets/spec.md: 9ce50b6dd2475cf80a301a30645d20538f9b9a8b
+  openspec/specs/target-configuration/spec.md: 89e7ad183a505c7230fb280ec3303ae67c25abeb
+  openspec/specs/tui-workflows/spec.md: 5e69ddefb494ef0d8ea71437ad7d548c30706678
+  openspec/specs/user-scope-onboarding/spec.md: 7de05f51f7c321ed063d2d2e34d38660a26cd16c

@@ -1637,6 +1637,7 @@ fn remote_inventory_rows_never_offer_mutation() {
             warnings: vec!["Name differs from skill directory".to_owned()],
         }],
         warning: None,
+        catalog: Default::default(),
     };
     let mut model = Model::new(Workspace::Library, replica_rows("build", inventory));
     model.host_labels.push("build".to_owned());

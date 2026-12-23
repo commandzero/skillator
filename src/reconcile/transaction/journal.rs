@@ -1,4 +1,4 @@
-//! Filesystem undo records for a CLI enablement transaction.
+//! Filesystem undo records for a scope transaction.
 use super::*;
 use crate::fs_safety::{EntryIdentity, PhysicalDirectory};
 use crate::reconcile::artifacts::{identify_new_directory, physical_parent};
@@ -64,9 +64,9 @@ pub(super) struct Journal<'a> {
 }
 
 #[derive(Default)]
-pub(super) struct Cleanup {
-    pub(super) recovery: Vec<String>,
-    pub(super) retained: Vec<PathBuf>,
+pub(crate) struct Cleanup {
+    pub(crate) recovery: Vec<String>,
+    pub(crate) retained: Vec<PathBuf>,
 }
 
 impl<'a> Journal<'a> {
@@ -77,6 +77,13 @@ impl<'a> Journal<'a> {
             holdings: Vec::new(),
             recovered: Vec::new(),
         }
+    }
+
+    /// A successful independent operation remains reversible until the scope inputs are final.
+    pub(super) fn absorb(&mut self, operation: Self) {
+        self.undo.extend(operation.undo);
+        self.holdings.extend(operation.holdings);
+        self.recovered.extend(operation.recovered);
     }
 
     pub(super) fn ensure_directories(&mut self, path: &Path) -> Result<(), ApplyFailure> {
@@ -116,7 +123,7 @@ impl<'a> Journal<'a> {
         stage: Stage<'_>,
     ) -> Result<(), ApplyFailure> {
         let (candidate_path, candidate) = self.stage(path, stage)?;
-        self.displace(path, expected)?;
+        self.displace(path, expected, None)?;
         NoFaults.before_publication(path);
         if NoFaults.fail_publication(path) {
             return Err(failed("injected publication failure"));
@@ -190,13 +197,19 @@ impl<'a> Journal<'a> {
         &mut self,
         path: &Path,
         expected: &EntryFingerprint,
+        identity: Option<EntryIdentity>,
     ) -> Result<(), ApplyFailure> {
         if *expected == EntryFingerprint::Missing {
             return require_fingerprint(path, expected);
         }
         let prior = Stamp::read(path)?;
-        if &prior.fingerprint != expected {
+        if &prior.fingerprint != expected
+            || identity.is_some_and(|identity| prior.identity != identity)
+        {
             return Err(ApplyFailure::Changed);
+        }
+        if identity.is_some() {
+            crate::skillsets::check_removal_payload(path).map_err(failed)?;
         }
         let parent = path
             .parent()

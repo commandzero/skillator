@@ -1,5 +1,8 @@
 //! Command-line parsing, dispatch, and report rendering.
 
+mod skillsets;
+use skillsets::{LibrarySkillsetCommand, TargetSkillsetCommand, UserSkillsetCommand};
+
 use crate::app::{
     AppPaths, CommandReport, LibraryInventoryReport, LibraryLocationsReport, LibraryWorkflow,
     ReportStatus, ScopeEnablementsReport, SkillSelector, SyncMode, SyncWorkflow,
@@ -68,6 +71,9 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum LibraryCommand {
+    /// Manage named groups of Library skills.
+    #[command(subcommand)]
+    Skillset(LibrarySkillsetCommand),
     /// Push leader skills to followers, or pull from this follower's leader.
     #[command(
         long_about = "Deliver the leader's current skills using rsync over SSH. On the leader, push to configured followers; on a follower, pull from its configured leader. Leader content replaces follower edits and removes stale files only inside ~/.skillator/library/replica. User selections and materializations stay host-local."
@@ -112,6 +118,9 @@ struct LibraryUpdateArgs {
 
 #[derive(Debug, Subcommand)]
 enum TargetCommand {
+    /// Toggle Skillsets in a repository Skill Directory.
+    #[command(subcommand)]
+    Skillset(TargetSkillsetCommand),
     /// List saved skills and their observed state.
     List(TargetListArgs),
     /// Link one Library skill into a Git repository.
@@ -132,6 +141,9 @@ struct InitArgs {
 
 #[derive(Debug, Subcommand)]
 enum UserCommand {
+    /// Toggle Skillsets in a User Skill Directory.
+    #[command(subcommand)]
+    Skillset(UserSkillsetCommand),
     /// List saved user skills and their observed state.
     List(OutputArgs),
     /// Link one Library skill for the current user.
@@ -274,6 +286,8 @@ struct SyncCommandArgs {
 
 #[derive(Debug, Subcommand)]
 enum SyncCommand {
+    /// Synchronize saved User Scope selections.
+    User(SyncOutputArgs),
     /// Update skills from this checkout's Target configuration.
     Target(SyncArgs),
     /// Copy Target configuration from the primary worktree, then update skills.
@@ -411,6 +425,7 @@ fn validate_output(output: &OutputArgs) -> Result<(), ExitCode> {
 
 fn run_library_command(paths: &AppPaths, command: LibraryCommand) -> ExitCode {
     match command {
+        LibraryCommand::Skillset(command) => skillsets::run_library(paths, command),
         LibraryCommand::Rsync(arguments) => run_library_rsync(paths, arguments),
         LibraryCommand::Update(arguments) => run_library_update(paths, arguments),
         LibraryCommand::Add {
@@ -520,6 +535,7 @@ fn run_library_update(paths: &AppPaths, arguments: LibraryUpdateArgs) -> ExitCod
 
 fn run_target_command(paths: &AppPaths, command: TargetCommand) -> ExitCode {
     match command {
+        TargetCommand::Skillset(command) => skillsets::run_target(paths, command),
         TargetCommand::List(arguments) => {
             if let Err(code) = validate_output(&arguments.output) {
                 return code;
@@ -628,6 +644,7 @@ fn run_user_command(paths: &AppPaths, command: UserCommand) -> ExitCode {
         };
     }
     let (arguments, materialization) = match command {
+        UserCommand::Skillset(command) => return skillsets::run_user(paths, command),
         UserCommand::List(_) => unreachable!("handled above"),
         UserCommand::Link(arguments) => (arguments, Some(MaterializationKind::Linked)),
         UserCommand::Copy(arguments) => (arguments, Some(MaterializationKind::Copied)),
@@ -761,6 +778,14 @@ fn finish_report(
 
 fn run_sync_command(paths: &AppPaths, arguments: SyncCommandArgs) -> ExitCode {
     match arguments.command {
+        Some(SyncCommand::User(output)) => run_sync_workflow(
+            paths,
+            SyncArgs {
+                directory: None,
+                output,
+            },
+            |paths, _, mode| UserScopeWorkflow::sync(paths, mode),
+        ),
         Some(SyncCommand::Target(arguments)) => run_target_sync(paths, arguments),
         Some(SyncCommand::Worktree(arguments)) => run_worktree_sync(paths, arguments),
         None => {
@@ -928,6 +953,7 @@ fn render_scope_enablements(report: ScopeEnablementsReport, arguments: &OutputAr
                         enablement.resolution,
                         enablement.observed_state
                     ));
+                    append_skillset_contributions(enablement, &mut text);
                 }
                 for diagnostic in &directory.diagnostics {
                     text.push_str(&format!("  warning\t{diagnostic}\n"));
@@ -945,6 +971,24 @@ fn render_scope_enablements(report: ScopeEnablementsReport, arguments: &OutputAr
         OutputFormat::Yaml => render_serialized_yaml(&report),
     };
     write_rendered(rendered, 0)
+}
+
+fn append_skillset_contributions(
+    enablement: &crate::app::ScopeEnablementReport,
+    text: &mut String,
+) {
+    if enablement.skillsets.is_empty() {
+        return;
+    }
+    let direct = if enablement.individually_selected {
+        "individual + "
+    } else {
+        ""
+    };
+    text.push_str(&format!(
+        "    {direct}via {}\n",
+        enablement.skillsets.join(", ")
+    ));
 }
 
 fn render_target_registry(report: TargetRegistryReport, arguments: &OutputArgs) -> ExitCode {
